@@ -6,7 +6,6 @@ use codex_api::{
 };
 use codex_client::{HttpTransport, Request, RequestBody, Response, StreamResponse, TransportError};
 use codex_http_client::{HttpClientFactory, OutboundProxyPolicy};
-use codex_protocol::protocol::RealtimeVoice;
 use futures::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use std::sync::{Arc, Mutex};
@@ -41,7 +40,6 @@ fn config() -> RealtimeSessionConfig {
         event_parser: RealtimeEventParser::V1,
         session_mode: RealtimeSessionMode::Conversational,
         output_modality: RealtimeOutputModality::Audio,
-        voice: Some(RealtimeVoice::Cove),
     }
 }
 

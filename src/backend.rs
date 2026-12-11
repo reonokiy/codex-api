@@ -389,6 +389,7 @@ impl Backend {
                     session_source: Some(SessionSource::Exec),
                     extra_headers: headers,
                     compression,
+                    tool_results: Vec::new(),
                     turn_state: Some(Arc::new(OnceLock::new())),
                 };
                 client.stream_request(request.clone(), options).await

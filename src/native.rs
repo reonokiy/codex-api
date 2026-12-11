@@ -523,7 +523,6 @@ impl Backend {
                 crate::transport::ProxyTransport {
                     http,
                     audio_headers: if audio { default_headers } else { None },
-                    configured_chatgpt_cookies_present: self.factory.has_chatgpt_cookies(),
                     failed: failed.clone(),
                 },
                 provider,
