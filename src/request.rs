@@ -230,8 +230,9 @@ impl CreateResponse {
             model
                 .model_messages
                 .as_ref()
-                .and_then(|v| v.instructions_template.clone())
-                .unwrap_or_else(|| codex_models_manager::model_info::BASE_INSTRUCTIONS.to_owned())
+                .and_then(|v| v.instructions_template.as_deref())
+                .unwrap_or(codex_models_manager::model_info::BASE_INSTRUCTIONS)
+                .to_owned()
         });
         let namespace = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, session_id.as_bytes());
         let mut prefix = Vec::new();

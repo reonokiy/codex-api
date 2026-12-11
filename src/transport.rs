@@ -91,7 +91,6 @@ pub struct StandaloneTransport {
 pub struct ProxyTransport {
     pub http: codex_http_client::HttpClient,
     pub audio_headers: Option<http::HeaderMap>,
-    pub configured_chatgpt_cookies_present: bool,
     pub failed: std::sync::Arc<std::sync::Mutex<Option<Response>>>,
 }
 impl HttpTransport for ProxyTransport {
@@ -125,7 +124,6 @@ impl HttpTransport for ProxyTransport {
                 request_bytes = prepared.body.as_ref().map_or(0, Bytes::len),
                 explicit_cookie_header_present = prepared.headers.contains_key("cookie"),
                 shared_cookie_jar_enabled = true,
-                configured_chatgpt_cookies_present = self.configured_chatgpt_cookies_present,
                 "audio upstream wire request"
             );
         }

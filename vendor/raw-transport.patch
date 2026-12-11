@@ -8,7 +8,7 @@
  pub(crate) mod realtime_call;
  pub(crate) mod realtime_websocket;
  pub(crate) mod responses;
-@@ -13,11 +14,13 @@
+@@ -14,11 +15,13 @@
  pub use images::ImagesClient;
  pub use memories::MemoriesClient;
  pub use models::ModelsClient;
@@ -75,8 +75,8 @@
 +}
 --- a/src/endpoint/realtime_websocket/methods.rs
 +++ b/src/endpoint/realtime_websocket/methods.rs
-@@ -65,6 +65,8 @@
- const REALTIME_WIRE_LOG_TARGET: &str = "codex_api::realtime_websocket::wire";
+@@ -64,6 +64,8 @@
+ 
  mod sideband;
  const OPENAI_REALTIME_API_BASE_URL: &str = "https://api.openai.com/v1";
 +
@@ -84,7 +84,7 @@
  
  struct WsStream {
      tx_command: mpsc::Sender<WsCommand>,
-@@ -919,6 +921,39 @@
+@@ -912,6 +914,39 @@
          self
      }
  
@@ -124,7 +124,7 @@
      pub async fn connect(
          &self,
          config: RealtimeSessionConfig,
-@@ -1090,17 +1125,84 @@
+@@ -1082,17 +1117,79 @@
          session_initialization: RealtimeSessionInitialization,
          transcript_state: RealtimeTranscriptState,
      ) -> Result<RealtimeWebsocketConnection, ApiError> {
@@ -161,11 +161,7 @@
 +            RealtimeSessionInitialization::ExistingCall => false,
 +        };
 +        if initialize_session {
-+            let voice = config.voice_or_default();
-+            debug!(
-+                session_id = config.session_id.as_deref().unwrap_or("<none>"),
-+                "realtime websocket sending session.update"
-+            );
++            debug!("realtime websocket sending session.update");
 +            connection
 +                .writer
 +                .send_session_update(
@@ -173,7 +169,6 @@
 +                    config.initial_items,
 +                    config.session_mode,
 +                    config.output_modality,
-+                    voice,
 +                    config.delegation_ack_filler,
 +                )
 +                .await?;
@@ -214,7 +209,7 @@
          request.headers_mut().extend(headers);
          if let Some(auth) = &self.auth {
              let headers = std::mem::take(request.headers_mut());
-@@ -1132,53 +1234,30 @@
+@@ -1124,47 +1221,29 @@
          let (stream, response) = connector
              .connect(request, websocket_config())
              .await
@@ -237,7 +232,6 @@
 +                error => map_realtime_websocket_connect_error(error),
 +            })?;
          info!(
-             ws_url = %ws_url,
              status = %response.status(),
              "realtime websocket connected"
          );
@@ -257,11 +251,7 @@
 -            RealtimeSessionInitialization::ExistingCall => false,
 -        };
 -        if initialize_session {
--            let voice = config.voice_or_default();
--            debug!(
--                session_id = config.session_id.as_deref().unwrap_or("<none>"),
--                "realtime websocket sending session.update"
--            );
+-            debug!("realtime websocket sending session.update");
 -            connection
 -                .writer
 -                .send_session_update(
@@ -269,7 +259,6 @@
 -                    config.initial_items,
 -                    config.session_mode,
 -                    config.output_modality,
--                    voice,
 -                    config.delegation_ack_filler,
 -                )
 -                .await?;
@@ -298,7 +287,7 @@
  pub use methods::RealtimeWebsocketConnection;
 --- a/src/endpoint/responses.rs
 +++ b/src/endpoint/responses.rs
-@@ -132,6 +132,20 @@
+@@ -162,6 +162,20 @@
              .await
      }
  
@@ -321,7 +310,7 @@
          body: EncodedJsonBody,
 --- a/src/endpoint/responses_websocket.rs
 +++ b/src/endpoint/responses_websocket.rs
-@@ -502,6 +502,52 @@
+@@ -743,6 +743,52 @@
          .await
      }
  
@@ -374,7 +363,7 @@
      /// Opens a WebSocket connection long enough to validate the upgrade response.
      ///
      /// The probe uses the same URL construction, headers, authentication, TLS,
-@@ -691,6 +737,35 @@
+@@ -929,6 +975,35 @@
          reasoning_included,
          server_model,
      ))
@@ -412,7 +401,7 @@
  fn websocket_config() -> WebSocketConfig {
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -63,11 +63,13 @@
+@@ -66,11 +66,13 @@
  pub use crate::endpoint::ImagesClient;
  pub use crate::endpoint::MemoriesClient;
  pub use crate::endpoint::ModelsClient;
@@ -426,7 +415,7 @@
  pub use crate::endpoint::RealtimeSessionConfig;
  pub use crate::endpoint::RealtimeSessionMode;
  pub use crate::endpoint::RealtimeTranscriptState;
-@@ -88,6 +90,7 @@
+@@ -92,6 +94,7 @@
  pub use crate::error::ApiError;
  pub use crate::files::HostedFileUploadContext;
  pub use crate::files::OPENAI_FILE_UPLOAD_LIMIT_BYTES;
