@@ -44,4 +44,10 @@ for client in [expected["binary"], *expected["companions"]]:
 
 staged = json.loads(subprocess.check_output(["git", "show", f":{path}"]))
 if staged != expected:
-    raise SystemExit(f"The staged Codex baseline does not match the official {tag} release")
+    mismatches = sorted(
+        key for key in set(expected) | set(staged) if expected.get(key) != staged.get(key)
+    )
+    raise SystemExit(
+        f"The staged Codex baseline does not match the official {tag} release "
+        f"(differing keys: {', '.join(mismatches)})"
+    )

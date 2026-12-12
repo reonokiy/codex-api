@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '27 6 * * *'
   workflow_dispatch:
+    inputs:
+      auto_merge:
+        description: Approve and merge if checks pass and the branch ruleset allows
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,6 +26,8 @@ jobs:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: 2
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       branch: ${{ steps.release.outputs.branch }}
@@ -36,7 +44,7 @@ jobs:
           PUBLISH_CONFIGURED: ${{ secrets.CODEX_UPGRADE_PR_TOKEN != '' }}
         run: |
           current=$(jq -er '.tag' baseline/codex-release.lock.json)
-          latest=$(curl -fsSL --max-time 30 https://api.github.com/repos/openai/codex/releases/latest | jq -er '.tag_name')
+          latest=$(gh api repos/openai/codex/releases/latest --jq 'select(.draft == false and .prerelease == false) | .tag_name')
           stable_tag='^rust-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           if [[ ! $current =~ $stable_tag || ! $latest =~ $stable_tag ]]; then
             echo '::error::Expected the pinned and latest release tags to have the form rust-vX.Y.Z.'
@@ -68,6 +76,15 @@ jobs:
           fi
           printf 'tag=%s\nbranch=%s\n' "$latest" "$branch" >> "$GITHUB_OUTPUT"
 
+      - name: Cache Rust dependencies
+        if: steps.release.outputs.tag != ''
+        uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97 # v2.8.2
+      - name: Prepare build dependencies
+        if: steps.release.outputs.tag != ''
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libssl-dev pkg-config
       - name: Install Copilot CLI
         if: steps.release.outputs.tag != ''
         run: npm install --prefix "$RUNNER_TEMP/copilot" @github/copilot@1.0.124
@@ -84,18 +101,25 @@ jobs:
           TARGET_TAG: ${{ steps.release.outputs.tag }}
         run: |
           prompt=$(
-            printf 'Upgrade the gateway to official Codex release %s (https://github.com/openai/codex/releases/tag/%s). Follow the patterns in upgrades #25, #26, and #29, including docs/upgrade-0.177.1-validation.md.\n\n' "$TARGET_TAG" "$TARGET_TAG"
+            printf 'Upgrade the gateway to official Codex release %s (https://github.com/openai/codex/releases/tag/%s). Follow the pattern of the latest docs/upgrade-*-validation.md file in this repository.\n\n' "$TARGET_TAG" "$TARGET_TAG"
             cat <<'EOF'
-          - Pin the release tag and commit, official asset digests, and Codex dependencies. Align Cargo patches and Cargo.lock with upstream. Update the Rust toolchain and container base when required.
+          - Pin the release tag, annotated tag object, commit, official asset digests, and Codex dependencies. Align Cargo patches and Cargo.lock with upstream. Update the Rust toolchain and container base when required.
           - Refresh vendored codex-api and reapply or adapt vendor/raw-transport.patch. Preserve gateway behavior and make the compatibility changes required by the release.
-          - Update active version references and keep historical upgrade records intact.
-          - Run cargo setup, formatting and locked workspace tests, the pinned source audit, and the official client tests against local fixtures as in the Container image workflow. Report results and any checks you could not run.
+          - Update active version references and keep historical upgrade records intact; add a new docs/upgrade-<VER>-validation.md record.
+          - Run cargo setup, formatting, clippy (`cargo clippy --workspace --all-targets --locked -- -D warnings`), locked workspace tests, the pinned source audit, and the official client tests against local fixtures as in the Container image workflow. Report results and any checks you could not run.
           - Keep your changes in the working tree for the publishing job. Do not edit .github, commit, or push.
           EOF
           )
           "$RUNNER_TEMP/copilot/node_modules/.bin/copilot" -p "$prompt" \
-            --model auto --auto-tier efficiency --no-ask-user --disable-builtin-mcps \
-            --allow-tool='write,shell(git:*),shell(cargo:*),shell(rustup:*),shell(python3:*),shell(uv:*),shell(curl:*),shell(jq:*),shell(cp:*),shell(rsync:*),shell(diff:*),shell(sha256sum:*)'
+            --model auto --auto-tier balance --no-ask-user --disable-builtin-mcps \
+            --secret-env-vars=COPILOT_GITHUB_TOKEN \
+            --allow-url='github.com' --allow-url='api.github.com' \
+            --allow-url='raw.githubusercontent.com' --allow-url='objects.githubusercontent.com' \
+            --allow-url='release-assets.githubusercontent.com' \
+            --allow-url='crates.io' --allow-url='index.crates.io' --allow-url='static.crates.io' \
+            --allow-url='pypi.org' --allow-url='files.pythonhosted.org' \
+            --allow-url='static.rust-lang.org' \
+            --allow-tool='write,shell(git:*),shell(cargo:*),shell(rustup:*),shell(python3:*),shell(uv:*),shell(curl:*),shell(jq:*),shell(cp:*),shell(mv:*),shell(rm:*),shell(mkdir:*),shell(patch:*),shell(rsync:*),shell(diff:*),shell(sha256sum:*)'
       - name: Save the proposed changes
         if: steps.release.outputs.tag != ''
         run: |
@@ -131,7 +155,8 @@ jobs:
       - name: Open the draft upgrade PR
         id: draft
         env:
-          GH_TOKEN: ${{ secrets.CODEX_UPGRADE_PR_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_TOKEN: ${{ secrets.CODEX_UPGRADE_PR_TOKEN }}
           BASE_BRANCH: ${{ github.event.repository.default_branch }}
           TARGET_TAG: ${{ needs.prepare.outputs.tag }}
           HEAD_BRANCH: ${{ needs.prepare.outputs.branch }}
@@ -167,10 +192,26 @@ jobs:
 
           title="Upgrade upstream Codex to $version"
           git -c user.name='Codex release upgrade' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "$title"
-          gh auth setup-git
-          git push origin "HEAD:refs/heads/$branch"
-          if ! pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch" --draft \
-            --title "$title" --body "Updates the gateway to [Codex $version](https://github.com/openai/codex/releases/tag/$TARGET_TAG). Prepared by Copilot CLI using Auto → Efficiency."); then
+          if git diff --quiet "$GITHUB_SHA" HEAD -- \
+            .cargo scripts tests xtask Dockerfile pyproject.toml uv.lock \
+            vendor/codex-api/src vendor/codex-api/tests vendor/raw-transport.patch \
+            src ':(exclude)src/lib.rs' ':(exclude)src/lite_instructions.rs'; then
+            checks_unchanged=true
+            review_note='Only release pins, lockfiles, docs, and version constants changed.'
+          else
+            checks_unchanged=false
+            review_note='Changes touch tests, container/tooling config, or gateway implementation; leaving the PR as a draft for manual review.'
+            echo "::warning::$review_note"
+          fi
+          diff_stat=$(git diff --stat "$GITHUB_SHA" HEAD)
+          fence="\`\`\`"
+          pr_body=$(printf 'Updates the gateway to [Codex %s](https://github.com/openai/codex/releases/tag/%s). Prepared by Copilot CLI using Auto → Balance.\n\n%s\n\n%stext\n%s\n%s\n' \
+            "$version" "$TARGET_TAG" "$review_note" "$fence" "$diff_stat" "$fence")
+
+          GH_TOKEN="$PUBLISH_TOKEN" gh auth setup-git
+          GH_TOKEN="$PUBLISH_TOKEN" git push origin "HEAD:refs/heads/$branch"
+          if ! pr_url=$(GH_TOKEN="$PUBLISH_TOKEN" gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch" --draft \
+            --title "$title" --body "$pr_body"); then
             echo "::error::The upgrade branch was pushed. Open a draft at https://github.com/$GITHUB_REPOSITORY/compare/$BASE_BRANCH...${branch}?expand=1"
             exit 1
           fi
@@ -180,16 +221,15 @@ jobs:
             echo '::error::GitHub did not return an upgrade PR number.'
             exit 1
           fi
-          printf 'pr_number=%s\nhead_sha=%s\nhead_branch=%s\n' "$pr_number" "$(git rev-parse HEAD)" "$branch" >> "$GITHUB_OUTPUT"
-          if git diff --quiet "$GITHUB_SHA" HEAD -- .cargo scripts tests xtask; then
-            echo 'checks_unchanged=true' >> "$GITHUB_OUTPUT"
-          else
-            echo '::warning::The upgrade changes tests or validation tools. Leaving the PR as a draft.'
-          fi
+          printf 'pr_number=%s\nhead_sha=%s\nhead_branch=%s\nchecks_unchanged=%s\n' \
+            "$pr_number" "$(git rev-parse HEAD)" "$branch" "$checks_unchanged" >> "$GITHUB_OUTPUT"
 
   finalize:
     needs: publish
-    if: needs.publish.outputs.pr_number != '' && needs.publish.outputs.checks_unchanged == 'true'
+    if: >-
+      (vars.CODEX_UPGRADE_AUTO_MERGE == 'true' || inputs.auto_merge == true) &&
+      needs.publish.outputs.pr_number != '' &&
+      needs.publish.outputs.checks_unchanged == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     permissions:
@@ -202,6 +242,20 @@ jobs:
       HEAD_BRANCH: ${{ needs.publish.outputs.head_branch }}
       BASE_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
+      - name: Verify branch ruleset for automatic merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/rules/branches/$BASE_BRANCH" |
+            jq -e 'any(.[]; .type == "required_status_checks" and
+              .parameters.strict_required_status_checks_policy == true and
+              ([.parameters.required_status_checks[].context] as $checks |
+                ["Rust and official client compatibility",
+                 "image (ubuntu-24.04, linux/amd64, amd64)",
+                 "image (ubuntu-24.04-arm, linux/arm64, arm64)"] | all(. as $req | $checks | index($req) != null)))' >/dev/null; then
+            echo "::error::Automatic approval and merge require an active ruleset on $BASE_BRANCH with up-to-date branches and required Container image checks."
+            exit 1
+          fi
       - name: Wait for the upgrade checks
         id: checks
         env:
@@ -265,8 +319,11 @@ jobs:
             if ! gh api "repos/$GITHUB_REPOSITORY/rules/branches/$BASE_BRANCH" |
               jq -e 'any(.[]; .type == "required_status_checks" and
                 .parameters.strict_required_status_checks_policy == true and
-                (.parameters.required_status_checks | length) > 0)' >/dev/null; then
-              echo "::error::Automatic approval and merge require an active ruleset on $BASE_BRANCH with required checks and up-to-date branches."
+                ([.parameters.required_status_checks[].context] as $checks |
+                  ["Rust and official client compatibility",
+                   "image (ubuntu-24.04, linux/amd64, amd64)",
+                   "image (ubuntu-24.04-arm, linux/arm64, arm64)"] | all(. as $req | $checks | index($req) != null)))' >/dev/null; then
+              echo "::error::Automatic approval and merge require an active ruleset on $BASE_BRANCH with up-to-date branches and required Container image checks."
               exit 1
             fi
           }

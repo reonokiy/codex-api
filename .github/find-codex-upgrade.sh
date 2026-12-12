@@ -13,7 +13,7 @@ while IFS=$'\t' read -r branch sha url; do
     "chore/upgrade-codex-$version"|"chore/upgrade-codex-$version-"*|"copilot/upgrade-upstream-codex-${version//./-}") ;;
     *)
       pinned=$(gh api "repos/$GITHUB_REPOSITORY/contents/baseline/codex-release.lock.json?ref=$sha" \
-        -H 'Accept: application/vnd.github.raw+json' --jq '.tag')
+        -H 'Accept: application/vnd.github.raw+json' --jq '.tag' 2>/dev/null || true)
       [[ $pinned == "$tag" ]] || continue
       ;;
   esac
