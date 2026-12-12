@@ -1,0 +1,83 @@
+name: Codex release upgrade
+
+on:
+  schedule:
+    - cron: '27 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: codex-release-upgrade
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  request-upgrade:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check the latest stable Codex release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(jq -er '.tag' baseline/codex-release.lock.json)
+          latest=$(gh api repos/openai/codex/releases/latest --jq '.tag_name')
+          stable_tag='^rust-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! $current =~ $stable_tag || ! $latest =~ $stable_tag ]]; then
+            echo '::error::Expected the pinned and latest release tags to have the form rust-vX.Y.Z.'
+            exit 1
+          fi
+          newer=$(printf '%s\n' "$current" "$latest" | LC_ALL=C sort -V | tail -n 1)
+          if [[ $latest == "$current" || $newer != "$latest" ]]; then
+            echo "Pinned Codex $current is up to date."
+            exit 0
+          fi
+          echo "tag=$latest" >> "$GITHUB_OUTPUT"
+      - name: Assign the upgrade to GitHub Copilot
+        if: steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.COPILOT_UPGRADE_TOKEN }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          TARGET_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          if [[ -z $GH_TOKEN ]]; then
+            echo '::notice::Set the COPILOT_UPGRADE_TOKEN Actions secret to assign upgrades to Copilot.'
+            exit 0
+          fi
+
+          title="Upgrade upstream Codex to ${TARGET_TAG#rust-v}"
+          requester=$(gh api user --jq '.login')
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" |
+            jq -sr --arg title "$title" --arg requester "$requester" '
+              first(.[][] | select(.title == $title and (has("pull_request") | not) and
+                (.user.login == $requester or any(.assignees[]?; .login == "copilot-swe-agent[bot]"))) |
+                .html_url) // empty')
+          if [[ -n $existing ]]; then
+            echo "Upgrade already requested: $existing"
+            exit 0
+          fi
+
+          body=$(
+            printf 'Prepare a draft PR for the official stable release [%s](https://github.com/openai/codex/releases/tag/%s), following upgrades #25, #26, and #29.\n\n' "$TARGET_TAG" "$TARGET_TAG"
+            cat <<'EOF'
+          - Pin the release tag and commit, official asset digests, Codex dependencies, and Cargo.lock. Update the Rust toolchain and container base when required.
+          - Refresh vendored codex-api and reapply or adapt vendor/raw-transport.patch. Preserve gateway behavior and make the compatibility changes required by the release.
+          - Update active version references and keep historical upgrade records intact.
+          - Run cargo setup, formatting and locked workspace tests, the pinned source audit, and the official client tests against local fixtures as in the Container image workflow. Report results and any checks you could not run. Leave the PR for maintainer review and merge.
+          EOF
+          )
+          jq -n --arg title "$title" --arg body "$body" --arg repo "$GITHUB_REPOSITORY" --arg base "$BASE_BRANCH" '
+            {title: $title, body: $body, assignees: ["copilot-swe-agent[bot]"],
+             agent_assignment: {target_repo: $repo, base_branch: $base}}' |
+            gh api --method POST -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "repos/$GITHUB_REPOSITORY/issues" --input - |
+            jq -er '.html_url as $url | if any(.assignees[]?; .login == "copilot-swe-agent[bot]")
+              then "Assigned to Copilot: \($url)" else error("Copilot was not assigned: \($url)") end'
