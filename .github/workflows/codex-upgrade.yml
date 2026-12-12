@@ -1,0 +1,168 @@
+name: Codex release upgrade
+
+on:
+  schedule:
+    - cron: '27 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency: codex-release-upgrade
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check the latest stable Codex release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          COPILOT_CONFIGURED: ${{ secrets.COPILOT_UPGRADE_TOKEN != '' }}
+          PUBLISH_CONFIGURED: ${{ secrets.CODEX_UPGRADE_PR_TOKEN != '' }}
+        run: |
+          current=$(jq -er '.tag' baseline/codex-release.lock.json)
+          latest=$(curl -fsSL --max-time 30 https://api.github.com/repos/openai/codex/releases/latest | jq -er '.tag_name')
+          stable_tag='^rust-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! $current =~ $stable_tag || ! $latest =~ $stable_tag ]]; then
+            echo '::error::Expected the pinned and latest release tags to have the form rust-vX.Y.Z.'
+            exit 1
+          fi
+          newer=$(printf '%s\n' "$current" "$latest" | LC_ALL=C sort -V | tail -n 1)
+          if [[ $latest == "$current" || $newer != "$latest" ]]; then
+            echo "Pinned Codex $current is up to date."
+            exit 0
+          fi
+
+          version=${latest#rust-v}
+          for branch in "chore/upgrade-codex-$version" "copilot/upgrade-upstream-codex-${version//./-}"; do
+            existing=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=all -f base="$BASE_BRANCH" -f head="$GITHUB_REPOSITORY_OWNER:$branch" \
+              --jq '.[0].html_url // empty')
+            if [[ -n $existing ]]; then
+              echo "Upgrade already requested: $existing"
+              exit 0
+            fi
+          done
+          if [[ $COPILOT_CONFIGURED != true || $PUBLISH_CONFIGURED != true ]]; then
+            echo '::notice::Set the COPILOT_UPGRADE_TOKEN and CODEX_UPGRADE_PR_TOKEN Actions secrets to enable upgrades.'
+            exit 0
+          fi
+          branch="chore/upgrade-codex-$version"
+          pending=$(git ls-remote origin "refs/heads/$branch")
+          if [[ -n $pending ]]; then
+            echo "::warning::The upgrade branch already exists without a PR. Open a draft at https://github.com/$GITHUB_REPOSITORY/compare/$BASE_BRANCH...${branch}?expand=1"
+            exit 0
+          fi
+          echo "tag=$latest" >> "$GITHUB_OUTPUT"
+
+      - name: Install Copilot CLI
+        if: steps.release.outputs.tag != ''
+        run: npm install --prefix "$RUNNER_TEMP/copilot" @github/copilot@1.0.124
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        if: steps.release.outputs.tag != ''
+        with:
+          version: "0.12.17"
+          python-version: "3.12"
+      - name: Prepare the upgrade with Copilot CLI
+        if: steps.release.outputs.tag != ''
+        env:
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_UPGRADE_TOKEN }}
+          COPILOT_AUTO_UPDATE: 'false'
+          TARGET_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          prompt=$(
+            printf 'Upgrade the gateway to official Codex release %s (https://github.com/openai/codex/releases/tag/%s). Follow the patterns in upgrades #25, #26, and #29, including docs/upgrade-0.177.1-validation.md.\n\n' "$TARGET_TAG" "$TARGET_TAG"
+            cat <<'EOF'
+          - Pin the release tag and commit, official asset digests, and Codex dependencies. Align Cargo patches and Cargo.lock with upstream. Update the Rust toolchain and container base when required.
+          - Refresh vendored codex-api and reapply or adapt vendor/raw-transport.patch. Preserve gateway behavior and make the compatibility changes required by the release.
+          - Update active version references and keep historical upgrade records intact.
+          - Run cargo setup, formatting and locked workspace tests, the pinned source audit, and the official client tests against local fixtures as in the Container image workflow. Report results and any checks you could not run.
+          - Keep your changes in the working tree for the publishing job. Do not edit .github, commit, or push.
+          EOF
+          )
+          "$RUNNER_TEMP/copilot/node_modules/.bin/copilot" -p "$prompt" \
+            --model auto --auto-tier efficiency --no-ask-user --disable-builtin-mcps \
+            --allow-tool='write,shell(git:*),shell(cargo:*),shell(rustup:*),shell(python3:*),shell(uv:*),shell(curl:*),shell(jq:*),shell(cp:*),shell(rsync:*),shell(diff:*),shell(sha256sum:*)'
+      - name: Save the proposed changes
+        if: steps.release.outputs.tag != ''
+        run: |
+          git add -A
+          git diff --cached --binary "$GITHUB_SHA" > "$RUNNER_TEMP/codex-upgrade.patch"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.release.outputs.tag != ''
+        with:
+          name: codex-upgrade
+          path: ${{ runner.temp }}/codex-upgrade.patch
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: codex-upgrade
+          path: ${{ runner.temp }}/codex-upgrade
+      - name: Open the draft upgrade PR
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_UPGRADE_PR_TOKEN }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          TARGET_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          version=${TARGET_TAG#rust-v}
+          branch="chore/upgrade-codex-$version"
+          patch="$RUNNER_TEMP/codex-upgrade/codex-upgrade.patch"
+          if [[ ! -s $patch ]]; then
+            echo '::error::Copilot did not produce an upgrade patch.'
+            exit 1
+          fi
+          git apply --cached "$patch"
+          if ! git diff --cached --quiet -- .github; then
+            echo '::error::An upgrade patch cannot change .github.'
+            exit 1
+          fi
+          if ! git show :baseline/codex-release.lock.json | jq -e --arg tag "$TARGET_TAG" '.tag == $tag' >/dev/null; then
+            echo "::error::The upgrade patch did not pin $TARGET_TAG."
+            exit 1
+          fi
+
+          refs=$(git ls-remote origin "refs/heads/$BASE_BRANCH" "refs/heads/$branch")
+          if ! awk -v sha="$GITHUB_SHA" -v ref="refs/heads/$BASE_BRANCH" '$1 == sha && $2 == ref {found=1} END {exit !found}' <<< "$refs"; then
+            echo '::error::The default branch advanced; run the workflow again.'
+            exit 1
+          fi
+          if awk -v ref="refs/heads/$branch" '$2 == ref {found=1} END {exit !found}' <<< "$refs"; then
+            echo "::error::The upgrade branch $branch already exists."
+            exit 1
+          fi
+
+          title="Upgrade upstream Codex to $version"
+          git -c user.name='Codex release upgrade' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "$title"
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          if ! gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch" --draft \
+            --title "$title" --body "Updates the gateway to [Codex $version](https://github.com/openai/codex/releases/tag/$TARGET_TAG). Prepared by Copilot CLI using Auto → Efficiency."; then
+            echo "::error::The upgrade branch was pushed. Open a draft at https://github.com/$GITHUB_REPOSITORY/compare/$BASE_BRANCH...${branch}?expand=1"
+            exit 1
+          fi
