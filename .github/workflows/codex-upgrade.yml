@@ -115,6 +115,10 @@ jobs:
     if: needs.prepare.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      pr_number: ${{ steps.draft.outputs.pr_number }}
+      head_sha: ${{ steps.draft.outputs.head_sha }}
+      head_branch: ${{ steps.draft.outputs.head_branch }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -125,6 +129,7 @@ jobs:
           name: codex-upgrade
           path: ${{ runner.temp }}/codex-upgrade
       - name: Open the draft upgrade PR
+        id: draft
         env:
           GH_TOKEN: ${{ secrets.CODEX_UPGRADE_PR_TOKEN }}
           BASE_BRANCH: ${{ github.event.repository.default_branch }}
@@ -161,8 +166,106 @@ jobs:
           git -c user.name='Codex release upgrade' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "$title"
           gh auth setup-git
           git push origin "HEAD:refs/heads/$branch"
-          if ! gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch" --draft \
-            --title "$title" --body "Updates the gateway to [Codex $version](https://github.com/openai/codex/releases/tag/$TARGET_TAG). Prepared by Copilot CLI using Auto → Efficiency."; then
+          if ! pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch" --draft \
+            --title "$title" --body "Updates the gateway to [Codex $version](https://github.com/openai/codex/releases/tag/$TARGET_TAG). Prepared by Copilot CLI using Auto → Efficiency."); then
             echo "::error::The upgrade branch was pushed. Open a draft at https://github.com/$GITHUB_REPOSITORY/compare/$BASE_BRANCH...${branch}?expand=1"
             exit 1
           fi
+          echo "$pr_url"
+          pr_number=${pr_url##*/}
+          if [[ ! $pr_number =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::GitHub did not return an upgrade PR number.'
+            exit 1
+          fi
+          printf 'pr_number=%s\nhead_sha=%s\nhead_branch=%s\n' "$pr_number" "$(git rev-parse HEAD)" "$branch" >> "$GITHUB_OUTPUT"
+
+  finalize:
+    needs: publish
+    if: needs.publish.outputs.pr_number != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    env:
+      PR_NUMBER: ${{ needs.publish.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.publish.outputs.head_sha }}
+      HEAD_BRANCH: ${{ needs.publish.outputs.head_branch }}
+      BASE_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Wait for the upgrade checks
+        id: checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "Waiting for Container image checks on PR #$PR_NUMBER ($HEAD_SHA)."
+          for attempt in {1..390}; do
+            run=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/image.yml/runs" \
+              -f event=pull_request -f branch="$HEAD_BRANCH" -f head_sha="$HEAD_SHA" |
+              jq -c --argjson pr "$PR_NUMBER" --arg repo "$GITHUB_REPOSITORY" --arg branch "$BASE_BRANCH" \
+                --arg base "$GITHUB_SHA" --arg head "$HEAD_SHA" '
+                  [.workflow_runs[] | select(.event == "pull_request" and .head_sha == $head and
+                    .head_repository.full_name == $repo and any(.pull_requests[]?;
+                      .number == $pr and .head.sha == $head and .base.ref == $branch and .base.sha == $base))]
+                  | max_by(.id) // empty')
+            if [[ -z $run ]]; then
+              if (( attempt >= 10 )); then
+                echo '::error::No Container image run matched the upgrade PR and both commits.'
+                exit 1
+              fi
+            else
+              status=$(jq -r '.status' <<< "$run")
+              if [[ $status == completed ]]; then
+                if [[ $(jq -r '.conclusion' <<< "$run") != success ]]; then
+                  echo '::error::The upgrade checks did not pass.'
+                  exit 1
+                fi
+                echo "run_id=$(jq -r '.id' <<< "$run")" >> "$GITHUB_OUTPUT"
+                exit 0
+              elif [[ $status == waiting || $status == action_required ]]; then
+                echo '::error::The upgrade checks are blocked.'
+                exit 1
+              fi
+            fi
+            sleep 30
+          done
+          echo '::error::The upgrade checks did not finish in time.'
+          exit 1
+      - name: Approve and merge the checked upgrade
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_TOKEN: ${{ secrets.CODEX_UPGRADE_PR_TOKEN }}
+          CI_RUN_ID: ${{ steps.checks.outputs.run_id }}
+        run: |
+          pull="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
+          check_pr() {
+            pr=$(gh api "$pull")
+            if ! jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$HEAD_BRANCH" --arg head "$HEAD_SHA" \
+              --arg base "$BASE_BRANCH" '.state == "open" and .head.repo.full_name == $repo and .head.ref == $branch and
+                .head.sha == $head and .base.repo.full_name == $repo and .base.ref == $base' <<< "$pr" >/dev/null ||
+              [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BASE_BRANCH" --jq '.object.sha') != "$GITHUB_SHA" ]]; then
+              echo '::error::The upgrade PR or its base changed after the checks.'
+              exit 1
+            fi
+            if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" |
+              jq -e '.status == "completed" and .conclusion == "success"' >/dev/null; then
+              echo '::error::The upgrade checks are no longer successful.'
+              exit 1
+            fi
+          }
+
+          check_pr
+          if [[ $(jq -r '.draft' <<< "$pr") == true ]]; then
+            GH_TOKEN="$PUBLISH_TOKEN" gh pr ready "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
+            check_pr
+          fi
+          if ! gh api --method POST "$pull/reviews" -f event=APPROVE -f commit_id="$HEAD_SHA" \
+            -f body="Automated approval: [Container image checks](https://github.com/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID) passed for this commit." \
+            --jq '.state' | grep -qx APPROVED; then
+            echo '::error::Automatic approval failed. Check the repository setting that allows GitHub Actions to approve pull requests.'
+            exit 1
+          fi
+          check_pr
+          GH_TOKEN="$PUBLISH_TOKEN" gh api --method PUT "$pull/merge" -f sha="$HEAD_SHA" -f merge_method=merge |
+            jq -er 'if .merged then .message else error(.message) end'
