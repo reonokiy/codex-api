@@ -148,10 +148,7 @@ jobs:
             echo '::error::An upgrade patch cannot change .github.'
             exit 1
           fi
-          if ! git show :baseline/codex-release.lock.json | jq -e --arg tag "$TARGET_TAG" '.tag == $tag' >/dev/null; then
-            echo "::error::The upgrade patch did not pin $TARGET_TAG."
-            exit 1
-          fi
+          python3 .github/verify-codex-release.py "$TARGET_TAG"
 
           refs=$(git ls-remote origin "refs/heads/$BASE_BRANCH" "refs/heads/$branch")
           if ! awk -v sha="$GITHUB_SHA" -v ref="refs/heads/$BASE_BRANCH" '$1 == sha && $2 == ref {found=1} END {exit !found}' <<< "$refs"; then
@@ -179,11 +176,10 @@ jobs:
             exit 1
           fi
           printf 'pr_number=%s\nhead_sha=%s\nhead_branch=%s\n' "$pr_number" "$(git rev-parse HEAD)" "$branch" >> "$GITHUB_OUTPUT"
-          if git diff --quiet "$GITHUB_SHA" HEAD -- .cargo scripts/fetch-codex-baseline.py scripts/smoke-container.py \
-            scripts/verify-codex-source.py tests/source_audit.rs xtask; then
+          if git diff --quiet "$GITHUB_SHA" HEAD -- .cargo scripts tests xtask; then
             echo 'checks_unchanged=true' >> "$GITHUB_OUTPUT"
           else
-            echo '::warning::The upgrade changes the audit or smoke-check tools. Leaving the PR as a draft.'
+            echo '::warning::The upgrade changes tests or validation tools. Leaving the PR as a draft.'
           fi
 
   finalize:

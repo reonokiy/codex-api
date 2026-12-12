@@ -106,7 +106,12 @@ jobs:
         run: cargo run --locked -p xtask -- smoke-container codex-api:test
   publish:
     needs: [sdk, image]
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft &&
+       !startsWith(github.head_ref, 'chore/upgrade-codex-') &&
+       !startsWith(github.head_ref, 'copilot/upgrade-upstream-codex-'))
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:

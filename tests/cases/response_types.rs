@@ -56,7 +56,8 @@ async fn actual_openai_sdk_response_types() {
                 let expected_lite = is_lite && context == "all_turns";
                 assert!(
                     row.1["input"][0]["type"] != "additional_tools",
-                    "requests without tools omit additional_tools in Codex 0.177.1"
+                    "requests without tools omit additional_tools in Codex {}",
+                    codex_api_gateway::CODEX_RELEASE
                 );
                 assert_eq!(
                     row.0.contains_key("x-openai-internal-codex-responses-lite"),
