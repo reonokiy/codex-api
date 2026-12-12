@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 90
     outputs:
       tag: ${{ steps.release.outputs.tag }}
+      branch: ${{ steps.release.outputs.branch }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -47,27 +48,25 @@ jobs:
             exit 0
           fi
 
-          version=${latest#rust-v}
-          for branch in "chore/upgrade-codex-$version" "copilot/upgrade-upstream-codex-${version//./-}"; do
-            existing=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
-              -f state=all -f base="$BASE_BRANCH" -f head="$GITHUB_REPOSITORY_OWNER:$branch" \
-              --jq '.[0].html_url // empty')
-            if [[ -n $existing ]]; then
-              echo "Upgrade already requested: $existing"
-              exit 0
-            fi
-          done
           if [[ $COPILOT_CONFIGURED != true || $PUBLISH_CONFIGURED != true ]]; then
             echo '::notice::Set the COPILOT_UPGRADE_TOKEN and CODEX_UPGRADE_PR_TOKEN Actions secrets to enable upgrades.'
             exit 0
           fi
-          branch="chore/upgrade-codex-$version"
-          pending=$(git ls-remote origin "refs/heads/$branch")
-          if [[ -n $pending ]]; then
-            echo "::warning::The upgrade branch already exists without a PR. Open a draft at https://github.com/$GITHUB_REPOSITORY/compare/$BASE_BRANCH...${branch}?expand=1"
+          existing=$(bash .github/find-codex-upgrade.sh "$latest")
+          if [[ -n $existing ]]; then
+            echo "$existing"
             exit 0
           fi
-          echo "tag=$latest" >> "$GITHUB_OUTPUT"
+          branch="chore/upgrade-codex-${latest#rust-v}"
+          pending=$(git ls-remote origin "refs/heads/$branch")
+          if [[ -n $pending ]]; then
+            if [[ $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
+              echo "::warning::Branch exists without an open PR. Dispatch manually for a fresh branch or review https://github.com/$GITHUB_REPOSITORY/compare/$BASE_BRANCH...${branch}?expand=1"
+              exit 0
+            fi
+            branch="$branch-$GITHUB_RUN_ID"
+          fi
+          printf 'tag=%s\nbranch=%s\n' "$latest" "$branch" >> "$GITHUB_OUTPUT"
 
       - name: Install Copilot CLI
         if: steps.release.outputs.tag != ''
@@ -135,9 +134,10 @@ jobs:
           GH_TOKEN: ${{ secrets.CODEX_UPGRADE_PR_TOKEN }}
           BASE_BRANCH: ${{ github.event.repository.default_branch }}
           TARGET_TAG: ${{ needs.prepare.outputs.tag }}
+          HEAD_BRANCH: ${{ needs.prepare.outputs.branch }}
         run: |
           version=${TARGET_TAG#rust-v}
-          branch="chore/upgrade-codex-$version"
+          branch=$HEAD_BRANCH
           patch="$RUNNER_TEMP/codex-upgrade/codex-upgrade.patch"
           if [[ ! -s $patch ]]; then
             echo '::error::Copilot did not produce an upgrade patch.'
@@ -150,6 +150,11 @@ jobs:
           fi
           python3 .github/verify-codex-release.py "$TARGET_TAG"
 
+          existing=$(bash .github/find-codex-upgrade.sh "$TARGET_TAG")
+          if [[ -n $existing ]]; then
+            echo "$existing"
+            exit 0
+          fi
           refs=$(git ls-remote origin "refs/heads/$BASE_BRANCH" "refs/heads/$branch")
           if ! awk -v sha="$GITHUB_SHA" -v ref="refs/heads/$BASE_BRANCH" '$1 == sha && $2 == ref {found=1} END {exit !found}' <<< "$refs"; then
             echo '::error::The default branch advanced; run the workflow again.'
@@ -221,7 +226,7 @@ jobs:
               status=$(jq -r '.status' <<< "$run")
               if [[ $status == completed ]]; then
                 if [[ $(jq -r '.conclusion' <<< "$run") != success ]]; then
-                  echo '::error::The upgrade checks did not pass.'
+                  echo '::error::Rerun failed Container image jobs, then rerun failed upgrade jobs if neither branch changed.'
                   exit 1
                 fi
                 echo "run_id=$(jq -r '.id' <<< "$run")" >> "$GITHUB_OUTPUT"
@@ -248,12 +253,20 @@ jobs:
               --arg base "$BASE_BRANCH" '.state == "open" and .head.repo.full_name == $repo and .head.ref == $branch and
                 .head.sha == $head and .base.repo.full_name == $repo and .base.ref == $base' <<< "$pr" >/dev/null ||
               [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BASE_BRANCH" --jq '.object.sha') != "$GITHUB_SHA" ]]; then
-              echo '::error::The upgrade PR or its base changed after the checks.'
+              echo '::error::PR or base changed. Review manually or close the stale PR and dispatch a fresh upgrade on the default branch.'
               exit 1
             fi
             if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" |
               jq -e '.status == "completed" and .conclusion == "success"' >/dev/null; then
               echo '::error::The upgrade checks are no longer successful.'
+              exit 1
+            fi
+            # GitHub's merge API pins only the head. The ruleset enforces an up-to-date base at merge time.
+            if ! gh api "repos/$GITHUB_REPOSITORY/rules/branches/$BASE_BRANCH" |
+              jq -e 'any(.[]; .type == "required_status_checks" and
+                .parameters.strict_required_status_checks_policy == true and
+                (.parameters.required_status_checks | length) > 0)' >/dev/null; then
+              echo "::error::Automatic approval and merge require an active ruleset on $BASE_BRANCH with required checks and up-to-date branches."
               exit 1
             fi
           }
