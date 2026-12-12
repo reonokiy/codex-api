@@ -119,6 +119,7 @@ jobs:
       pr_number: ${{ steps.draft.outputs.pr_number }}
       head_sha: ${{ steps.draft.outputs.head_sha }}
       head_branch: ${{ steps.draft.outputs.head_branch }}
+      checks_unchanged: ${{ steps.draft.outputs.checks_unchanged }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -178,10 +179,16 @@ jobs:
             exit 1
           fi
           printf 'pr_number=%s\nhead_sha=%s\nhead_branch=%s\n' "$pr_number" "$(git rev-parse HEAD)" "$branch" >> "$GITHUB_OUTPUT"
+          if git diff --quiet "$GITHUB_SHA" HEAD -- .cargo scripts/fetch-codex-baseline.py scripts/smoke-container.py \
+            scripts/verify-codex-source.py tests/source_audit.rs xtask; then
+            echo 'checks_unchanged=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::The upgrade changes the audit or smoke-check tools. Leaving the PR as a draft.'
+          fi
 
   finalize:
     needs: publish
-    if: needs.publish.outputs.pr_number != ''
+    if: needs.publish.outputs.pr_number != '' && needs.publish.outputs.checks_unchanged == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     permissions:
