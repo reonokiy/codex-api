@@ -1,4 +1,4 @@
-// Adapted from Codex 0.177.1 core/context/base_instructions.rs; Apache-2.0.
+// Adapted from Codex 0.177.3 core/context/base_instructions.rs; Apache-2.0.
 use codex_context_fragments::ContextualUserFragment;
 use codex_protocol::models::{ContentItem, ContentItemKind, input_text};
 

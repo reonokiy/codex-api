@@ -19,5 +19,5 @@ pub mod transfers;
 pub mod transport;
 pub mod websocket;
 
-pub const CODEX_RELEASE: &str = "0.177.1";
-pub const CODEX_REV: &str = "68bee04c62461278e97c4b88a9b04770aaa8539b";
+pub const CODEX_RELEASE: &str = "0.177.3";
+pub const CODEX_REV: &str = "58a34cdec07973026e933ce8ee6d436df11d22b9";
