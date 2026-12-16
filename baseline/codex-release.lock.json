@@ -1,29 +1,29 @@
 {
   "repository": "https://github.com/openai/codex.git",
-  "release": "0.177.4",
-  "tag": "rust-v0.177.4",
-  "tag_object": "14cc20e95e9a22439fdd9a5ae1a52a6b3269263e",
-  "commit": "50c90d2e9294930c2a5ee77eb106498f1e2a096e",
-  "published_at": "2026-12-12T21:59:07Z",
-  "release_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.4",
+  "release": "0.178.0",
+  "tag": "rust-v0.178.0",
+  "tag_object": "fa33ba54c77c5b3075b8502471d26b9d95896309",
+  "commit": "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d",
+  "published_at": "2026-12-15T22:13:51Z",
+  "release_url": "https://github.com/openai/codex/releases/tag/rust-v0.178.0",
   "prerelease": false,
   "companions": [
     {
       "asset": "bwrap-x86_64-unknown-linux-musl.tar.gz",
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/bwrap-x86_64-unknown-linux-musl.tar.gz",
-      "sha256": "ac948c9e9b76240086138efebfedf285671f60d45e50aec990ec4f7a99080de8",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.178.0/bwrap-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "7b089460efa97f926a715208f7c48d831b6b56b48ff80c4e9a0710823947282c",
       "executable": "codex-resources/bwrap"
     },
     {
       "asset": "codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
-      "sha256": "cef25d7c09536ee5cf7584e8fb0ace45c8ea589079919c6fcdc1dcca9a8190ae",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.178.0/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "66685c35e777bb019458795df0a1ac4865dd3e3e7c489fc703d45c2198108112",
       "executable": "codex-code-mode-host"
     }
   ],
   "binary": {
     "asset": "codex-x86_64-unknown-linux-musl.tar.gz",
-    "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-unknown-linux-musl.tar.gz",
-    "sha256": "ce7f935d57c42f85e579062da33705e99bd1f88dd174d2abd866db077e63d22c"
+    "url": "https://github.com/openai/codex/releases/download/rust-v0.178.0/codex-x86_64-unknown-linux-musl.tar.gz",
+    "sha256": "0509630fd2a65c6dd96b3bb6fdd7e3922c78899b324be86748f6fc3535b8705f"
   }
 }
