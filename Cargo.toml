@@ -6,8 +6,8 @@ license = "Apache-2.0"
 rust-version = "1.99.1"
 
 [dependencies]
-codex-context-fragments = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-websocket-client = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
+codex-context-fragments = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-websocket-client = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
 tokio-tungstenite = "0.28"
 zstd = "0.13"
 anyhow = "1"
@@ -31,22 +31,22 @@ opentelemetry = "0.31"
 opentelemetry_sdk = "0.31"
 opentelemetry-otlp = { version = "0.31", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 uuid = { version = "1", features = ["v4", "v5"] }
-codex-api = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-client = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-http-client = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-login = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-model-provider = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-model-provider-info = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-models-manager = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-protocol = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-config = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
+codex-api = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-client = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-http-client = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-login = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-model-provider = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-model-provider-info = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-models-manager = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-protocol = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-config = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
 
 
-codex-features = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
+codex-features = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
 
-codex-tools = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
+codex-tools = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
 
-codex-exec-server = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
+codex-exec-server = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.31", features = ["testing"] }
