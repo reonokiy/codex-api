@@ -95,7 +95,7 @@ impl Input {
                 images: images
                     .into_iter()
                     .map(|image| ImageReference::Inline {
-                        image_url: image.image_url,
+                        image_url: Arc::from(image.image_url),
                     })
                     .collect(),
                 prompt: self.prompt,
