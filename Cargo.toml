@@ -6,8 +6,8 @@ license = "Apache-2.0"
 rust-version = "1.99.1"
 
 [dependencies]
-codex-context-fragments = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
-codex-websocket-client = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-context-fragments = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-websocket-client = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
 tokio-tungstenite = "0.28"
 zstd = "0.13"
 anyhow = "1"
@@ -31,22 +31,22 @@ opentelemetry = "0.31"
 opentelemetry_sdk = "0.31"
 opentelemetry-otlp = { version = "0.31", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 uuid = { version = "1", features = ["v4", "v5"] }
-codex-api = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
-codex-client = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
-codex-http-client = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
-codex-login = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
-codex-model-provider = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
-codex-model-provider-info = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
-codex-models-manager = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
-codex-protocol = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
-codex-config = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-api = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-client = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-http-client = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-login = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-model-provider = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-model-provider-info = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-models-manager = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-protocol = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-config = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
 
 
-codex-features = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-features = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
 
-codex-tools = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-tools = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
 
-codex-exec-server = { git = "https://github.com/openai/codex.git", rev = "def35dcf1e9d26e96d542cbe87d9db15d088cb6b" }
+codex-exec-server = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.31", features = ["testing"] }
@@ -55,9 +55,6 @@ tempfile = "3"
 
 # Cargo does not inherit dependency workspace patches; these match Codex.
 [patch.crates-io]
-# Match upstream SQLx SQLite compatibility patches.
-sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
-sqlx-sqlite = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
 crossterm = { git = "https://github.com/openai-oss-forks/crossterm", rev = "dba8a0c326f197ff20ad2653cbecd736eb8374d0" }
 tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
 tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
