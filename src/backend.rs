@@ -17,6 +17,7 @@ use codex_model_provider::SharedModelProvider;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::protocol::SessionSource;
 use futures::StreamExt;
+use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{OnceCell, mpsc, oneshot};
 
@@ -492,10 +493,22 @@ impl Backend {
     async fn start_inner(
         &self,
         adapted: Adapted,
-        native: Native,
+        mut native: Native,
     ) -> Result<RunningResponse, GatewayError> {
         let body = native.as_ref().map(|(body, _)| body.get());
         if let Some(siwc) = self.siwc_for(body).await? {
+            // Only a native request can hold these items; the public adapter
+            // accepts no such input.
+            if let Some((body, _)) = &mut native
+                && body.get().contains("\"configuration_update\"")
+            {
+                let mut value: Value =
+                    serde_json::from_str(body.get()).map_err(GatewayError::internal)?;
+                if apply_effort_updates(&mut value, None).is_some() {
+                    *body =
+                        serde_json::value::to_raw_value(&value).map_err(GatewayError::internal)?;
+                }
+            }
             let mut rejected = None;
             loop {
                 let (token, bearer) = self.siwc_auth(siwc, rejected.as_deref()).await?;
@@ -664,17 +677,40 @@ impl Backend {
     }
 }
 
+/// Sign in with ChatGPT refuses `configuration_update` items, which change the
+/// reasoning effort from their place in the history on. Drops them and puts the
+/// last one's effort, or else `inherited`, into `reasoning.effort`. Returns what
+/// it put there.
+pub(crate) fn apply_effort_updates(body: &mut Value, inherited: Option<String>) -> Option<String> {
+    let mut effort = inherited;
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        input.retain(|item| match item["reasoning"]["effort"].as_str() {
+            Some(update) if item["type"] == "configuration_update" => {
+                effort = Some(update.to_owned());
+                false
+            }
+            _ => true,
+        });
+    }
+    if let Some(effort) = &effort {
+        if !body["reasoning"].is_object() {
+            body["reasoning"] = json!({});
+        }
+        body["reasoning"]["effort"] = effort.as_str().into();
+    }
+    effort
+}
+
 /// What in a Responses body Sign in with ChatGPT refuses and the Codex login
 /// accepts: the hosted image_generation tool, declared in `tools` or in a
 /// Responses Lite `additional_tools` item, and history that Codex keeps from
-/// image generation, multi-agent messages and reasoning effort changes.
+/// image generation and multi-agent messages.
 pub(crate) fn refused_by_siwc(body: &str) -> Option<&'static str> {
     // Most bodies name none of these, and then there is nothing to parse.
     if ![
         "\"image_generation\"",
         "\"image_generation_call\"",
         "\"agent_message\"",
-        "\"configuration_update\"",
         "\"encrypted_content\"",
     ]
     .iter()
@@ -699,7 +735,6 @@ pub(crate) fn refused_by_siwc(body: &str) -> Option<&'static str> {
             "additional_tools" => hosted(&item["tools"]).then_some(TOOL),
             "image_generation_call" => Some("image_generation_call items"),
             "agent_message" => Some("agent_message items"),
-            "configuration_update" => Some("configuration_update items"),
             "function_call_output" => item["output"]
                 .as_array()?
                 .iter()

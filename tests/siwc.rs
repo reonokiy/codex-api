@@ -248,7 +248,6 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
     );
     let image =
         history(json!({"type":"image_generation_call","status":"completed","result":"aGk="}));
-    let effort = history(json!({"type":"configuration_update","reasoning":{"effort":"low"}}));
     let encrypted = history(json!({"type":"function_call_output","call_id":"c",
         "output":[{"type":"encrypted_content","encrypted_content":"x"}]}));
     // Encrypted reasoning is in nearly every Codex request and stays on SIWC.
@@ -274,9 +273,7 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
         siwc: Some(siwc),
     };
     let (gateway_url, gateway) = serve(backend).await;
-    for body in [
-        &request, &lite, &agent, &image, &effort, &encrypted, &reasoning,
-    ] {
+    for body in [&request, &lite, &agent, &image, &encrypted, &reasoning] {
         client
             .post(format!("{gateway_url}/codex/responses"))
             .json(body)
@@ -305,9 +302,9 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
     {
         let tokens = tokens.lock().unwrap();
         let siwc: Vec<_> = tokens.iter().map(|token| token == "Bearer siwc").collect();
-        // Six HTTP requests on Codex and the reasoning one on SIWC, then the socket
+        // Five HTTP requests on Codex and the reasoning one on SIWC, then the socket
         // moves over at its second frame.
-        let http = [false, false, false, false, false, false, true];
+        let http = [false, false, false, false, false, true];
         assert_eq!(
             siwc,
             [&http[..], &[true, false, false]].concat(),
@@ -331,7 +328,7 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
         let reply = socket.next().await.unwrap().unwrap();
         assert!(reply.to_text().unwrap().contains(expected), "{reply}");
     }
-    assert_eq!(tokens.lock().unwrap().len(), 11);
+    assert_eq!(tokens.lock().unwrap().len(), 10);
     assert_ne!(tokens.lock().unwrap().last().unwrap(), "Bearer siwc");
     gateway.abort();
 
@@ -355,7 +352,165 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
             .unwrap()
             .contains("codex login")
     );
-    assert_eq!(tokens.lock().unwrap().len(), 11);
+    assert_eq!(tokens.lock().unwrap().len(), 10);
+    gateway.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn effort_changes_reach_siwc_as_the_request_effort() {
+    let received = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let seen = received.clone();
+    let upstream = Router::new().route(
+        "/responses",
+        axum::routing::any(
+            move |headers: HeaderMap,
+                  ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+                  body: Bytes| {
+                let seen = seen.clone();
+                async move {
+                    let token = headers["authorization"].to_str().unwrap().to_owned();
+                    let events = |id: usize| {
+                        ["response.created", "response.completed"].map(|kind| {
+                            json!({"type":kind,"response":{"id":format!("r{id}"),
+                                "object":"response","status":"completed","output":[]}})
+                        })
+                    };
+                    match ws {
+                        Ok(ws) => ws.on_upgrade(move |mut socket| async move {
+                            while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                                let id = {
+                                    let mut seen = seen.lock().unwrap();
+                                    let body = serde_json::from_str(&text).unwrap();
+                                    seen.push((token.clone(), body));
+                                    seen.len()
+                                };
+                                for event in events(id) {
+                                    let event = event.to_string().into();
+                                    socket.send(Message::Text(event)).await.unwrap();
+                                }
+                            }
+                        }),
+                        Err(_) => {
+                            let body = serde_json::from_slice(&body).unwrap();
+                            seen.lock().unwrap().push((token, body));
+                            let [_, completed] = events(0);
+                            respond(
+                                StatusCode::OK,
+                                "text/event-stream",
+                                format!("event: response.completed\ndata: {completed}\n\n"),
+                            )
+                        }
+                    }
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let siwc = Siwc::new(home.path());
+    siwc.save(
+        &Credential::import(
+            r#"{"client_id":"oaiapp_1","access_token":"siwc","refresh_token":"refresh-1"}"#,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let auth =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let (gateway_url, gateway) = serve(Backend {
+        provider: create_model_provider(
+            ModelProviderInfo::create_openai_provider(Some(url.clone())),
+            Some(auth.clone()),
+        ),
+        auth,
+        factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        api_transport: Default::default(),
+        chatgpt_base_url: url.clone(),
+        platform_base_url: url.clone(),
+        auth_base_url: url.clone(),
+        subscription_only: true,
+        compression: false,
+        agent_identity_policy: codex_login::AgentIdentityAuthPolicy::JwtOnly,
+        siwc: Some(siwc),
+    })
+    .await;
+    let model = codex_models_manager::bundled_models_response()
+        .unwrap()
+        .models[0]
+        .slug
+        .clone();
+    let update =
+        |effort: &str| json!({"type":"configuration_update","reasoning":{"effort":effort}});
+    let message = json!({"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"hi"}]});
+    let body = |input: Value| {
+        json!({"model":model,"stream":true,"input":input,
+            "reasoning":{"effort":"medium","summary":"auto"}})
+    };
+    let changed = body(json!([update("low"), message, update("high"), message]));
+    let mut with_image_tool = changed.clone();
+    with_image_tool["tools"] = json!([{"type":"image_generation"}]);
+
+    let client = reqwest::Client::new();
+    for body in [&changed, &with_image_tool] {
+        client
+            .post(format!("{gateway_url}/codex/responses"))
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    {
+        let received = received.lock().unwrap();
+        let (token, sent) = &received[0];
+        assert_eq!(token, "Bearer siwc");
+        assert_eq!(sent["input"], json!([message, message]));
+        assert_eq!(sent["reasoning"], json!({"effort":"high","summary":"auto"}));
+        // The Codex login takes the items as they are.
+        let (token, sent) = &received[1];
+        assert_ne!(token, "Bearer siwc");
+        assert_eq!(sent["input"], with_image_tool["input"]);
+        assert_eq!(sent["reasoning"], with_image_tool["reasoning"]);
+    }
+
+    let socket_url = format!("{}/codex/responses", gateway_url.replacen("http", "ws", 1));
+    let (mut socket, _) = tokio_tungstenite::connect_async(socket_url).await.unwrap();
+    let mut previous = None::<String>;
+    for (input, expected) in [
+        (json!([message, update("high"), message]), "high"),
+        // Codex sends only what is new, at the effort it began with.
+        (json!([message]), "high"),
+        (json!([update("low"), message]), "low"),
+        (json!([message]), "low"),
+        // A full history without an update starts over.
+        (json!([message]), "medium"),
+    ] {
+        let mut frame = body(input);
+        frame["type"] = "response.create".into();
+        if expected != "medium"
+            && let Some(previous) = &previous
+        {
+            frame["previous_response_id"] = previous.as_str().into();
+        }
+        socket.send(frame.to_string().into()).await.unwrap();
+        for _ in 0..2 {
+            let reply = socket.next().await.unwrap().unwrap();
+            let event: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            previous = event["response"]["id"].as_str().map(str::to_owned);
+        }
+        let sent = received.lock().unwrap().last().unwrap().1.clone();
+        assert_eq!(sent["reasoning"]["effort"], expected, "{sent}");
+        assert!(!sent.to_string().contains("configuration_update"), "{sent}");
+    }
     gateway.abort();
     upstream.abort();
 }
