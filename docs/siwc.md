@@ -46,17 +46,27 @@ With `siwc.json` present:
 | `/v1/responses`, `/codex/responses`, `/backend-api/codex/responses` (HTTP and WebSocket) | Usage, limits and every other account API |
 | `/v1/responses/compact` and its aliases | Images, search, audio transcription |
 | `/v1/models` and its aliases | Files, realtime, native proxy routes |
-| | Responses requests that declare the hosted `image_generation` tool |
+| | Responses requests that Sign in with ChatGPT refuses (below) |
 
 The Codex login is optional. Without it the gateway starts on `siwc.json` alone,
-the account APIs answer 401 and an `image_generation` request answers 400. With
+the account APIs answer 401 and a request Sign in with ChatGPT refuses answers
+400. With
 it, use the same ChatGPT account so the usage APIs describe the account that
 serves the requests.
 
-Sign in with ChatGPT rejects the hosted `image_generation` tool, declared in
-`tools` or in a Responses Lite `additional_tools` item, so a request with it goes
-out on the Codex login. A WebSocket connection moves to the Codex login at the
-first such request and stays there.
+Sign in with ChatGPT refuses some things the Codex login accepts, so a request
+with any of them goes out on the Codex login:
+
+- the hosted `image_generation` tool, declared in `tools` or in a Responses Lite
+  `additional_tools` item;
+- `image_generation_call`, `agent_message` and `configuration_update` input
+  items;
+- `encrypted_content` in a `function_call_output`.
+
+Codex keeps these items in the conversation history, so every later request of
+that conversation goes out on the Codex login too. A WebSocket connection moves
+to the Codex login at the first such request and stays there. The gateway logs
+each move with what caused it.
 
 Request and response bodies, `usage` (including cached and cache-write tokens),
 `prompt_cache_key`, session headers and `x-codex-turn-state` pass through as they

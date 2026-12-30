@@ -1,6 +1,6 @@
 //! A connection-preserving relay. The caller's Codex parser consumes original messages.
 use crate::{
-    backend::declares_image_generation,
+    backend::refused_by_siwc,
     error::GatewayError,
     server::{
         Gateway, authorize, forward_request_headers, forward_response_headers, timeout_error,
@@ -51,12 +51,12 @@ pub async fn upgrade(
     let codex_headers = forward_request_headers(&headers);
     let codex = gateway.backend.siwc.is_some().then(|| {
         let gateway = gateway.clone();
-        Box::new(move || {
+        Box::new(move |refused| {
             let (gateway, headers) = (gateway.clone(), codex_headers.clone());
             async move {
                 gateway
                     .backend
-                    .connect_image_generation_websocket(headers)
+                    .connect_refused_websocket(headers, refused)
                     .await
             }
             .boxed()
@@ -116,7 +116,7 @@ pub(crate) async fn relay<S, E>(
 
 /// Opens the upstream that takes over a connection on the Codex login.
 pub(crate) type CodexSwitch<S> =
-    Box<dyn FnMut() -> BoxFuture<'static, Result<S, GatewayError>> + Send>;
+    Box<dyn FnMut(&'static str) -> BoxFuture<'static, Result<S, GatewayError>> + Send>;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_with_telemetry<S, E>(
@@ -150,8 +150,8 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                                     }
                                 }
                             } else { v.as_str().to_owned() };
-                            if let Some(connect) = codex.as_mut() && declares_image_generation(&text) {
-                                match connect().await {
+                            if let Some(connect) = codex.as_mut() && let Some(refused) = refused_by_siwc(&text) {
+                                match connect(refused).await {
                                     Ok(connected) => { upstream = connected; codex = None; }
                                     Err(error) => {
                                         let event=serde_json::json!({"type":"error","status":error.status.as_u16(),"error":error.payload()["error"]});

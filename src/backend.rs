@@ -74,19 +74,24 @@ impl Backend {
     /// The Sign in with ChatGPT login to send this Responses body on. A request it
     /// refuses goes to the Codex login instead.
     async fn siwc_for(&self, body: Option<&str>) -> Result<Option<&Siwc>, GatewayError> {
-        if self.siwc.is_some() && body.is_some_and(declares_image_generation) {
-            self.require_codex_login_for_image_generation().await?;
+        if self.siwc.is_some()
+            && let Some(refused) = body.and_then(refused_by_siwc)
+        {
+            self.require_codex_login_for(refused).await?;
             return Ok(None);
         }
         Ok(self.siwc.as_ref())
     }
 
-    async fn require_codex_login_for_image_generation(&self) -> Result<(), GatewayError> {
+    async fn require_codex_login_for(&self, refused: &str) -> Result<(), GatewayError> {
         match self.provider.auth().await {
-            Some(_) => Ok(()),
-            None => Err(GatewayError::invalid(
-                "Sign in with ChatGPT does not support the image_generation tool; remove the tool, or add a Codex login (codex login) to send such requests on it",
-            )),
+            Some(_) => {
+                tracing::info!(refused, "Sending a request on the Codex login");
+                Ok(())
+            }
+            None => Err(GatewayError::invalid(format!(
+                "Sign in with ChatGPT does not accept {refused}; add a Codex login (codex login) to send such requests on it",
+            ))),
         }
     }
 
@@ -138,11 +143,12 @@ impl Backend {
     }
 
     /// The Codex login's Responses socket for a request Sign in with ChatGPT refuses.
-    pub(crate) async fn connect_image_generation_websocket(
+    pub(crate) async fn connect_refused_websocket(
         &self,
         headers: http::HeaderMap,
+        refused: &str,
     ) -> Result<codex_websocket_client::WebSocketConnection, GatewayError> {
-        self.require_codex_login_for_image_generation().await?;
+        self.require_codex_login_for(refused).await?;
         let (connection, _) = self
             .connect_codex_websocket(headers, "/responses", None)
             .await?;
@@ -612,26 +618,48 @@ impl Backend {
     }
 }
 
-/// The hosted image_generation tool, declared in `tools` or in a Responses Lite
-/// `additional_tools` item. It is what the Codex login runs and Sign in with
-/// ChatGPT refuses.
-pub(crate) fn declares_image_generation(body: &str) -> bool {
-    if !body.contains("\"image_generation\"") {
-        return false;
+/// What in a Responses body Sign in with ChatGPT refuses and the Codex login
+/// accepts: the hosted image_generation tool, declared in `tools` or in a
+/// Responses Lite `additional_tools` item, and history that Codex keeps from
+/// image generation, multi-agent messages and reasoning effort changes.
+pub(crate) fn refused_by_siwc(body: &str) -> Option<&'static str> {
+    // Most bodies name none of these, and then there is nothing to parse.
+    if ![
+        "\"image_generation\"",
+        "\"image_generation_call\"",
+        "\"agent_message\"",
+        "\"configuration_update\"",
+        "\"encrypted_content\"",
+    ]
+    .iter()
+    .any(|name| body.contains(name))
+    {
+        return None;
     }
-    let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
+    let body = serde_json::from_str::<serde_json::Value>(body).ok()?;
     let hosted = |tools: &serde_json::Value| {
         tools
             .as_array()
             .is_some_and(|tools| tools.iter().any(|tool| tool["type"] == "image_generation"))
     };
-    hosted(&body["tools"])
-        || body["input"].as_array().is_some_and(|items| {
-            items
+    const TOOL: &str = "the image_generation tool";
+    if hosted(&body["tools"]) {
+        return Some(TOOL);
+    }
+    body["input"]
+        .as_array()?
+        .iter()
+        .find_map(|item| match item["type"].as_str()? {
+            "additional_tools" => hosted(&item["tools"]).then_some(TOOL),
+            "image_generation_call" => Some("image_generation_call items"),
+            "agent_message" => Some("agent_message items"),
+            "configuration_update" => Some("configuration_update items"),
+            "function_call_output" => item["output"]
+                .as_array()?
                 .iter()
-                .any(|item| item["type"] == "additional_tools" && hosted(&item["tools"]))
+                .any(|part| part["type"] == "encrypted_content")
+                .then_some("encrypted function call output"),
+            _ => None,
         })
 }
 

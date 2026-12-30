@@ -186,7 +186,7 @@ async fn responses_use_siwc_and_refresh_once_while_account_apis_keep_codex() {
 }
 
 #[tokio::test]
-async fn image_generation_goes_to_the_codex_login() {
+async fn what_siwc_refuses_goes_to_the_codex_login() {
     let tokens = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = tokens.clone();
     let completed = json!({"type":"response.completed","response":{"id":"r","object":"response",
@@ -239,6 +239,20 @@ async fn image_generation_goes_to_the_codex_login() {
         "tools":[{"type":"image_generation"}]});
     let lite = json!({"model":"gpt-5.1","stream":true,
         "input":[{"type":"additional_tools","tools":[{"type":"image_generation"}]}]});
+    // History that Codex carries from earlier turns. agent_message is the item a
+    // multi-agent conversation replays in every later request.
+    let history = |item: Value| json!({"model":"gpt-5.1","stream":true,"input":[item]});
+    let agent = history(
+        json!({"type":"agent_message","author":"/root","recipient":"/root/a",
+        "content":[{"type":"input_text","text":"done"}]}),
+    );
+    let image =
+        history(json!({"type":"image_generation_call","status":"completed","result":"aGk="}));
+    let effort = history(json!({"type":"configuration_update","reasoning":{"effort":"low"}}));
+    let encrypted = history(json!({"type":"function_call_output","call_id":"c",
+        "output":[{"type":"encrypted_content","encrypted_content":"x"}]}));
+    // Encrypted reasoning is in nearly every Codex request and stays on SIWC.
+    let reasoning = history(json!({"type":"reasoning","summary":[],"encrypted_content":"x"}));
     let client = reqwest::Client::new();
 
     let auth =
@@ -260,7 +274,9 @@ async fn image_generation_goes_to_the_codex_login() {
         siwc: Some(siwc),
     };
     let (gateway_url, gateway) = serve(backend).await;
-    for body in [&request, &lite] {
+    for body in [
+        &request, &lite, &agent, &image, &effort, &encrypted, &reasoning,
+    ] {
         client
             .post(format!("{gateway_url}/codex/responses"))
             .json(body)
@@ -289,8 +305,14 @@ async fn image_generation_goes_to_the_codex_login() {
     {
         let tokens = tokens.lock().unwrap();
         let siwc: Vec<_> = tokens.iter().map(|token| token == "Bearer siwc").collect();
-        // Two HTTP requests on Codex, then the socket moves over at its second frame.
-        assert_eq!(siwc, [false, false, true, false, false], "{tokens:?}");
+        // Six HTTP requests on Codex and the reasoning one on SIWC, then the socket
+        // moves over at its second frame.
+        let http = [false, false, false, false, false, false, true];
+        assert_eq!(
+            siwc,
+            [&http[..], &[true, false, false]].concat(),
+            "{tokens:?}"
+        );
     }
     gateway.abort();
 
@@ -314,7 +336,7 @@ async fn image_generation_goes_to_the_codex_login() {
             .unwrap()
             .contains("codex login")
     );
-    assert_eq!(tokens.lock().unwrap().len(), 5);
+    assert_eq!(tokens.lock().unwrap().len(), 10);
     gateway.abort();
     upstream.abort();
 }
