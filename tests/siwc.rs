@@ -3,6 +3,7 @@
 use axum::{
     Router,
     body::{Body, Bytes},
+    extract::{WebSocketUpgrade, ws::Message, ws::rejection::WebSocketUpgradeRejection},
     http::{HeaderMap, StatusCode, Uri},
     response::Response,
 };
@@ -15,6 +16,7 @@ use codex_http_client::{HttpClientFactory, OutboundProxyPolicy};
 use codex_login::{AuthManager, CodexAuth};
 use codex_model_provider::create_model_provider;
 use codex_model_provider_info::ModelProviderInfo;
+use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
@@ -181,4 +183,158 @@ async fn responses_use_siwc_and_refresh_once_while_account_apis_keep_codex() {
     }
     gateway.abort();
     upstream.abort();
+}
+
+#[tokio::test]
+async fn image_generation_goes_to_the_codex_login() {
+    let tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = tokens.clone();
+    let completed = json!({"type":"response.completed","response":{"id":"r","object":"response",
+        "status":"completed","output":[]}})
+    .to_string();
+    let upstream =
+        Router::new().route(
+            "/responses",
+            axum::routing::any(
+                move |headers: HeaderMap,
+                      ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
+                    let token = headers["authorization"].to_str().unwrap().to_owned();
+                    match ws {
+                        Ok(ws) => ws.on_upgrade(move |mut socket| async move {
+                            while let Some(Ok(Message::Text(_))) = socket.recv().await {
+                                seen.lock().unwrap().push(token.clone());
+                                socket
+                                    .send(Message::Text(completed.clone().into()))
+                                    .await
+                                    .unwrap();
+                            }
+                        }),
+                        Err(_) => {
+                            seen.lock().unwrap().push(token);
+                            respond(
+                                StatusCode::OK,
+                                "text/event-stream",
+                                format!("event: response.completed\ndata: {completed}\n\n"),
+                            )
+                        }
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let siwc = Siwc::new(home.path());
+    siwc.save(
+        &Credential::import(
+            r#"{"client_id":"oaiapp_1","access_token":"siwc","refresh_token":"refresh-1"}"#,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let request = json!({"model":"gpt-5.1","stream":true,"input":[],
+        "tools":[{"type":"image_generation"}]});
+    let lite = json!({"model":"gpt-5.1","stream":true,
+        "input":[{"type":"additional_tools","tools":[{"type":"image_generation"}]}]});
+    let client = reqwest::Client::new();
+
+    let auth =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let backend = Backend {
+        provider: create_model_provider(
+            ModelProviderInfo::create_openai_provider(Some(url.clone())),
+            Some(auth.clone()),
+        ),
+        auth,
+        factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        api_transport: Default::default(),
+        chatgpt_base_url: url.clone(),
+        platform_base_url: url.clone(),
+        auth_base_url: url.clone(),
+        subscription_only: true,
+        compression: false,
+        agent_identity_policy: codex_login::AgentIdentityAuthPolicy::JwtOnly,
+        siwc: Some(siwc),
+    };
+    let (gateway_url, gateway) = serve(backend).await;
+    for body in [&request, &lite] {
+        client
+            .post(format!("{gateway_url}/codex/responses"))
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    let socket_url = format!("{}/codex/responses", gateway_url.replacen("http", "ws", 1));
+    let (mut socket, _) = tokio_tungstenite::connect_async(socket_url).await.unwrap();
+    let mut frame = request.clone();
+    frame["type"] = "response.create".into();
+    for text in [
+        json!({"type":"response.create","model":"gpt-5.1","input":[]}).to_string(),
+        frame.to_string(),
+        json!({"type":"response.create","model":"gpt-5.1","input":[]}).to_string(),
+    ] {
+        socket.send(text.into()).await.unwrap();
+        let reply = socket.next().await.unwrap().unwrap();
+        assert!(reply.to_text().unwrap().contains("response.completed"));
+    }
+    {
+        let tokens = tokens.lock().unwrap();
+        let siwc: Vec<_> = tokens.iter().map(|token| token == "Bearer siwc").collect();
+        // Two HTTP requests on Codex, then the socket moves over at its second frame.
+        assert_eq!(siwc, [false, false, true, false, false], "{tokens:?}");
+    }
+    gateway.abort();
+
+    // Without a Codex login the gateway says so and sends nothing upstream.
+    let mut backend = codex_api_gateway::settings::load_backend(home.path().to_owned())
+        .await
+        .unwrap();
+    backend.platform_base_url = url;
+    let (gateway_url, gateway) = serve(backend).await;
+    let response = client
+        .post(format!("{gateway_url}/codex/responses"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: Value = response.json().await.unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("codex login")
+    );
+    assert_eq!(tokens.lock().unwrap().len(), 5);
+    gateway.abort();
+    upstream.abort();
+}
+
+async fn serve(backend: Backend) -> (String, tokio::task::JoinHandle<()>) {
+    let app = router(Gateway {
+        allow_restricted_api: true,
+        max_request_bytes: 1024 * 1024,
+        telemetry: None,
+        backend,
+        models: codex_models_manager::bundled_models_response()
+            .unwrap()
+            .models,
+        key: None,
+        concurrency: Arc::new(tokio::sync::Semaphore::new(4)),
+        timeout: Duration::from_secs(5),
+        transfers: None,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, task)
 }

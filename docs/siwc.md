@@ -46,10 +46,17 @@ With `siwc.json` present:
 | `/v1/responses`, `/codex/responses`, `/backend-api/codex/responses` (HTTP and WebSocket) | Usage, limits and every other account API |
 | `/v1/responses/compact` and its aliases | Images, search, audio transcription |
 | `/v1/models` and its aliases | Files, realtime, native proxy routes |
+| | Responses requests that declare the hosted `image_generation` tool |
 
-The Codex login is optional. Without it the gateway starts on `siwc.json` alone
-and the right-hand column answers 401. With it, use the same ChatGPT account so
-the usage APIs describe the account that serves the requests.
+The Codex login is optional. Without it the gateway starts on `siwc.json` alone,
+the account APIs answer 401 and an `image_generation` request answers 400. With
+it, use the same ChatGPT account so the usage APIs describe the account that
+serves the requests.
+
+Sign in with ChatGPT rejects the hosted `image_generation` tool, declared in
+`tools` or in a Responses Lite `additional_tools` item, so a request with it goes
+out on the Codex login. A WebSocket connection moves to the Codex login at the
+first such request and stays there.
 
 Request and response bodies, `usage` (including cached and cache-write tokens),
 `prompt_cache_key`, session headers and `x-codex-turn-state` pass through as they
@@ -59,9 +66,6 @@ do on the Codex login.
 
 These come from the upstream and are returned unchanged:
 
-- The hosted `image_generation` tool is rejected
-  (`subscription_sharing_unsupported_capability`). Image endpoints still work,
-  on the Codex login.
 - Usage limits use their own error codes, for example
   `subscription_sharing_usage_limit_exceeded`.
 - Responses carry no `x-codex-*` rate limit headers.

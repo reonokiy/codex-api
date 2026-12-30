@@ -1,5 +1,6 @@
 //! A connection-preserving relay. The caller's Codex parser consumes original messages.
 use crate::{
+    backend::declares_image_generation,
     error::GatewayError,
     server::{
         Gateway, authorize, forward_request_headers, forward_response_headers, timeout_error,
@@ -13,7 +14,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
 use std::{sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message as Upstream;
 
@@ -46,6 +47,21 @@ pub async fn upgrade(
     .await
     .map_err(|_| timeout_error())??;
     let idle = gateway.timeout;
+    // A connection on Sign in with ChatGPT moves to the Codex login when a request needs it.
+    let codex_headers = forward_request_headers(&headers);
+    let codex = gateway.backend.siwc.is_some().then(|| {
+        let gateway = gateway.clone();
+        Box::new(move || {
+            let (gateway, headers) = (gateway.clone(), codex_headers.clone());
+            async move {
+                gateway
+                    .backend
+                    .connect_image_generation_websocket(headers)
+                    .await
+            }
+            .boxed()
+        }) as CodexSwitch<codex_websocket_client::WebSocketConnection>
+    });
     let public = uri.path().starts_with("/v1/");
     let session = headers
         .get("thread-id")
@@ -65,6 +81,7 @@ pub async fn upgrade(
                 &gateway.models,
                 &session,
                 telemetry,
+                codex,
             )
             .await;
         });
@@ -92,10 +109,16 @@ pub(crate) async fn relay<S, E>(
         models,
         session,
         crate::telemetry::RequestTelemetry::new(None, &HeaderMap::new()),
+        None,
     )
     .await;
 }
 
+/// Opens the upstream that takes over a connection on the Codex login.
+pub(crate) type CodexSwitch<S> =
+    Box<dyn FnMut() -> BoxFuture<'static, Result<S, GatewayError>> + Send>;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_with_telemetry<S, E>(
     mut client: WebSocket,
     mut upstream: S,
@@ -104,6 +127,7 @@ pub(crate) async fn relay_with_telemetry<S, E>(
     models: &[codex_protocol::openai_models::ModelInfo],
     session: &str,
     telemetry: crate::telemetry::RequestTelemetry,
+    mut codex: Option<CodexSwitch<S>>,
 ) where
     S: futures::Stream<Item = Result<Upstream, E>> + futures::Sink<Upstream> + Unpin,
 {
@@ -126,6 +150,15 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                                     }
                                 }
                             } else { v.as_str().to_owned() };
+                            if let Some(connect) = codex.as_mut() && declares_image_generation(&text) {
+                                match connect().await {
+                                    Ok(connected) => { upstream = connected; codex = None; }
+                                    Err(error) => {
+                                        let event=serde_json::json!({"type":"error","status":error.status.as_u16(),"error":error.payload()["error"]});
+                                        return client.send(Message::Text(event.to_string().into())).await.is_ok();
+                                    }
+                                }
+                            }
                             usage.request(&text);
                             Upstream::Text(text.into())
                         },

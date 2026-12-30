@@ -71,6 +71,25 @@ impl Backend {
             .map_err(GatewayError::internal)
     }
 
+    /// The Sign in with ChatGPT login to send this Responses body on. A request it
+    /// refuses goes to the Codex login instead.
+    async fn siwc_for(&self, body: Option<&str>) -> Result<Option<&Siwc>, GatewayError> {
+        if self.siwc.is_some() && body.is_some_and(declares_image_generation) {
+            self.require_codex_login_for_image_generation().await?;
+            return Ok(None);
+        }
+        Ok(self.siwc.as_ref())
+    }
+
+    async fn require_codex_login_for_image_generation(&self) -> Result<(), GatewayError> {
+        match self.provider.auth().await {
+            Some(_) => Ok(()),
+            None => Err(GatewayError::invalid(
+                "Sign in with ChatGPT does not support the image_generation tool; remove the tool, or add a Codex login (codex login) to send such requests on it",
+            )),
+        }
+    }
+
     /// The token and its header, refreshed first if expiring or `rejected`.
     async fn siwc_auth(
         &self,
@@ -118,6 +137,18 @@ impl Backend {
             .await
     }
 
+    /// The Codex login's Responses socket for a request Sign in with ChatGPT refuses.
+    pub(crate) async fn connect_image_generation_websocket(
+        &self,
+        headers: http::HeaderMap,
+    ) -> Result<codex_websocket_client::WebSocketConnection, GatewayError> {
+        self.require_codex_login_for_image_generation().await?;
+        let (connection, _) = self
+            .connect_codex_websocket(headers, "/responses", None)
+            .await?;
+        Ok(connection)
+    }
+
     pub async fn connect_websocket_endpoint(
         &self,
         headers: http::HeaderMap,
@@ -150,6 +181,16 @@ impl Backend {
                 }
             }
         }
+        self.connect_codex_websocket(headers, endpoint, query).await
+    }
+
+    /// The upstream WebSocket on the Codex login.
+    async fn connect_codex_websocket(
+        &self,
+        headers: http::HeaderMap,
+        endpoint: &str,
+        query: Option<&str>,
+    ) -> Result<(codex_websocket_client::WebSocketConnection, http::HeaderMap), GatewayError> {
         let mut recovery = self.auth.unauthorized_recovery();
         let original = self.provider.auth().await.ok_or_else(GatewayError::auth)?;
         let account = (original.get_account_id(), original.get_chatgpt_user_id());
@@ -402,7 +443,8 @@ impl Backend {
         adapted: Adapted,
         native: Native,
     ) -> Result<RunningResponse, GatewayError> {
-        if let Some(siwc) = &self.siwc {
+        let body = native.as_ref().map(|(body, _)| body.get());
+        if let Some(siwc) = self.siwc_for(body).await? {
             let mut rejected = None;
             loop {
                 let (token, bearer) = self.siwc_auth(siwc, rejected.as_deref()).await?;
@@ -568,6 +610,29 @@ impl Backend {
             observer,
         }))
     }
+}
+
+/// The hosted image_generation tool, declared in `tools` or in a Responses Lite
+/// `additional_tools` item. It is what the Codex login runs and Sign in with
+/// ChatGPT refuses.
+pub(crate) fn declares_image_generation(body: &str) -> bool {
+    if !body.contains("\"image_generation\"") {
+        return false;
+    }
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let hosted = |tools: &serde_json::Value| {
+        tools
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["type"] == "image_generation"))
+    };
+    hosted(&body["tools"])
+        || body["input"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["type"] == "additional_tools" && hosted(&item["tools"]))
+        })
 }
 
 fn unauthorized(error: &ApiError) -> bool {
