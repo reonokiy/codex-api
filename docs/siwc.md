@@ -48,10 +48,12 @@ With `siwc.json` present:
 | `/v1/models` and its aliases | Files, realtime, native proxy routes |
 | | Responses requests that Sign in with ChatGPT refuses (below) |
 
-The Codex login is optional. Without it the gateway starts on `siwc.json` alone,
-the account APIs answer 401 and a request Sign in with ChatGPT refuses answers
-400. With
-it, use the same ChatGPT account so the usage APIs describe the account that
+The Codex login is optional. Without it the gateway starts on `siwc.json` alone
+and the account APIs answer 401. What only the Codex login can serve (a request
+Sign in with ChatGPT refuses, images, search) answers 429 `insufficient_quota`,
+so that a caller with several gateways tries another. A WebSocket that sends such
+a request is closed with code 1009, on which Codex repeats the turn over HTTP.
+With it, use the same ChatGPT account so the usage APIs describe the account that
 serves the requests.
 
 Sign in with ChatGPT refuses some things the Codex login accepts, so a request

@@ -135,9 +135,7 @@ impl Backend {
                 tracing::info!(refused, "Sending a request on the Codex login");
                 Ok(())
             }
-            None => Err(GatewayError::invalid(format!(
-                "Sign in with ChatGPT does not accept {refused}; add a Codex login (codex login) to send such requests on it",
-            ))),
+            None => Err(GatewayError::no_codex_login(refused)),
         }
     }
 
@@ -408,7 +406,12 @@ impl Backend {
         headers: http::HeaderMap,
     ) -> Result<(http::HeaderMap, bytes::Bytes), GatewayError> {
         let mut recovery = self.auth.unauthorized_recovery();
-        let original = self.provider.auth().await.ok_or_else(GatewayError::auth)?;
+        let Some(original) = self.provider.auth().await else {
+            return Err(match self.siwc {
+                Some(_) => GatewayError::no_codex_login("this endpoint"),
+                None => GatewayError::auth(),
+            });
+        };
         let account = (original.get_account_id(), original.get_chatgpt_user_id());
         let changes = self.auth.auth_change_receiver();
         loop {

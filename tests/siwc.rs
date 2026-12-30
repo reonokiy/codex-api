@@ -344,14 +344,31 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["type"], "insufficient_quota");
     assert!(
         error["error"]["message"]
             .as_str()
             .unwrap()
             .contains("codex login")
     );
+    let response = client
+        .post(format!("{gateway_url}/v1/alpha/search"))
+        .json(&json!({"id":"s","model":"gpt-5.1","input":"rust"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    // Codex leaves a socket for HTTP on close code 1009.
+    let socket_url = format!("{}/codex/responses", gateway_url.replacen("http", "ws", 1));
+    let (mut socket, _) = tokio_tungstenite::connect_async(socket_url).await.unwrap();
+    socket.send(frame.to_string().into()).await.unwrap();
+    let reply = socket.next().await.unwrap().unwrap();
+    let tokio_tungstenite::tungstenite::Message::Close(Some(close)) = reply else {
+        panic!("{reply}");
+    };
+    assert_eq!(u16::from(close.code), 1009);
     assert_eq!(tokens.lock().unwrap().len(), 10);
     gateway.abort();
     upstream.abort();

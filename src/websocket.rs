@@ -164,6 +164,14 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                                             return client.send(Message::Text(event.to_string().into())).await.is_ok();
                                         }
                                     }
+                                    // Codex answers this close code by repeating the turn over
+                                    // HTTP, where a caller that has several accounts can send it
+                                    // to one with a Codex login.
+                                    Err(error) if error.code == GatewayError::NO_CODEX_LOGIN => {
+                                        let close = CloseFrame { code: 1009, reason: "this turn needs a Codex login; send it over HTTP".into() };
+                                        let _ = client.send(Message::Close(Some(close))).await;
+                                        return false;
+                                    }
                                     Err(error) => {
                                         let event=serde_json::json!({"type":"error","status":error.status.as_u16(),"error":error.payload()["error"]});
                                         return client.send(Message::Text(event.to_string().into())).await.is_ok();
