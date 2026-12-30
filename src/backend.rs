@@ -40,10 +40,55 @@ type Adapted = Option<(ResponsesApiRequest, String)>;
 type Native = Option<(Box<serde_json::value::RawValue>, http::HeaderMap)>;
 
 pub struct RunningResponse {
-    pub events: mpsc::Receiver<WireEvent>,
+    events: mpsc::Receiver<WireEvent>,
+    /// Read from `events` to see how the stream begins, not yet handed out.
+    held: std::collections::VecDeque<WireEvent>,
     pub finished: oneshot::Receiver<Result<(), String>>,
     pub headers: http::HeaderMap,
     observer: tokio::task::JoinHandle<()>,
+}
+impl RunningResponse {
+    pub async fn next_event(&mut self) -> Option<WireEvent> {
+        match self.held.pop_front() {
+            Some(event) => Some(event),
+            None => self.events.recv().await,
+        }
+    }
+
+    /// Sign in with ChatGPT reports a spent allowance inside a 200 stream, after
+    /// the opening events. Answer 429 like the Codex login does, so that a caller
+    /// with several accounts can send the request to another one.
+    async fn refuse_spent_allowance(mut self) -> Result<Self, GatewayError> {
+        while let Some(event) = self.events.recv().await {
+            let value = &event.value;
+            let error = [&value["error"], &value["response"]["error"]]
+                .into_iter()
+                .find(|error| error["code"] == "subscription_sharing_usage_limit_exceeded");
+            if let Some(error) = error {
+                let body = serde_json::json!({ "error": error }).to_string();
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                return Err(GatewayError {
+                    status: http::StatusCode::TOO_MANY_REQUESTS,
+                    code: "upstream_error",
+                    message: "Sign in with ChatGPT usage limit reached".into(),
+                    upstream_response: Some((headers, body.into())),
+                });
+            }
+            let opening = matches!(
+                value["type"].as_str(),
+                Some("response.created" | "response.in_progress" | "response.metadata")
+            );
+            self.held.push_back(event);
+            if !opening {
+                break;
+            }
+        }
+        Ok(self)
+    }
 }
 impl Drop for RunningResponse {
     fn drop(&mut self) {
@@ -469,7 +514,7 @@ impl Backend {
                     )
                     .await?
                 {
-                    Ok(running) => return Ok(running),
+                    Ok(running) => return running.refuse_spent_allowance().await,
                     Err(error) if rejected.is_none() && unauthorized(&error) => {
                         rejected = Some(token);
                     }
@@ -612,6 +657,7 @@ impl Backend {
         Ok(Ok(RunningResponse {
             headers: response_headers.get().cloned().unwrap_or_default(),
             events: receiver,
+            held: Default::default(),
             finished,
             observer,
         }))

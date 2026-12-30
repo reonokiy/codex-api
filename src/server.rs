@@ -478,7 +478,7 @@ async fn respond(
             let mut sequence = 0u64;
             let mut timed_out = false;
             loop {
-                match tokio::time::timeout_at(deadline, running.events.recv()).await {
+                match tokio::time::timeout_at(deadline, running.next_event()).await {
                     Ok(Some(mut event)) => {
                         usage.observe_at(&event.value, event.received_at);
                         if aggregate_output && accumulator.observe(&mut event.value) {
@@ -526,7 +526,7 @@ async fn respond(
     } else {
         let _permit = permit;
         let terminal = loop {
-            let mut event = tokio::time::timeout_at(deadline, running.events.recv())
+            let mut event = tokio::time::timeout_at(deadline, running.next_event())
                 .await
                 .map_err(|_| {
                     usage.failure("upstream_timeout");

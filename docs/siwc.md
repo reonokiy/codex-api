@@ -76,10 +76,13 @@ do on the Codex login.
 
 ## Differences from the Codex login
 
-These come from the upstream and are returned unchanged:
+These come from the upstream:
 
 - Usage limits use their own error codes, for example
   `subscription_sharing_usage_limit_exceeded`.
+  Over HTTP the gateway answers a spent allowance with status 429, as the Codex
+  login does, although the upstream reports it inside a 200 stream. A WebSocket
+  receives the upstream's error frames.
 - Responses carry no `x-codex-*` rate limit headers.
 - Parameters such as `temperature`, `top_p`, `metadata`, `user` and
   `previous_response_id` over HTTP are rejected, so a native client that sends

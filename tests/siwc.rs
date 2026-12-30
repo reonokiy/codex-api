@@ -360,6 +360,81 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
     upstream.abort();
 }
 
+#[tokio::test]
+async fn a_spent_siwc_allowance_answers_429() {
+    let opening = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n";
+    let upstream = Router::new().route(
+        "/responses",
+        axum::routing::post(move |body: Bytes| async move {
+            let rest = if String::from_utf8_lossy(&body).contains("spent") {
+                json!({"type":"error","error":{"type":"invalid_request_error",
+                    "code":"subscription_sharing_usage_limit_exceeded","message":"limit"}})
+            } else {
+                json!({"type":"response.completed","response":{"id":"r","object":"response",
+                    "status":"completed","output":[]}})
+            };
+            let name = rest["type"].as_str().unwrap().to_owned();
+            respond(
+                StatusCode::OK,
+                "text/event-stream",
+                format!("{opening}event: {name}\ndata: {rest}\n\n"),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let siwc = Siwc::new(home.path());
+    siwc.save(
+        &Credential::import(
+            r#"{"client_id":"oaiapp_1","access_token":"siwc","refresh_token":"refresh-1"}"#,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let auth =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let (gateway_url, gateway) = serve(Backend {
+        provider: create_model_provider(
+            ModelProviderInfo::create_openai_provider(Some(url.clone())),
+            Some(auth.clone()),
+        ),
+        auth,
+        factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        api_transport: Default::default(),
+        chatgpt_base_url: url.clone(),
+        platform_base_url: url.clone(),
+        auth_base_url: url.clone(),
+        subscription_only: true,
+        compression: false,
+        agent_identity_policy: codex_login::AgentIdentityAuthPolicy::JwtOnly,
+        siwc: Some(siwc),
+    })
+    .await;
+    let send = |input: &str| {
+        reqwest::Client::new()
+            .post(format!("{gateway_url}/codex/responses"))
+            .json(&json!({"model":"gpt-5.1","stream":true,"input":input}))
+            .send()
+    };
+
+    let refused = send("spent").await.unwrap();
+    assert_eq!(refused.status(), 429);
+    assert_eq!(refused.headers()["content-type"], "application/json");
+    assert_eq!(
+        refused.json::<Value>().await.unwrap()["error"]["code"],
+        "subscription_sharing_usage_limit_exceeded"
+    );
+    // Any other stream arrives whole, the opening event that was held included.
+    let served = send("hello").await.unwrap().text().await.unwrap();
+    assert!(served.starts_with(opening), "{served}");
+    assert!(served.contains("response.completed"), "{served}");
+    gateway.abort();
+    upstream.abort();
+}
+
 async fn serve(backend: Backend) -> (String, tokio::task::JoinHandle<()>) {
     let app = router(Gateway {
         allow_restricted_api: true,
