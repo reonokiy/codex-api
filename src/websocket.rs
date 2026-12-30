@@ -1,6 +1,6 @@
 //! A connection-preserving relay. The caller's Codex parser consumes original messages.
 use crate::{
-    backend::{apply_effort_updates, refused_by_siwc},
+    backend::{may_need_rewrite, refused_by_siwc, rewrite_for_siwc},
     error::GatewayError,
     server::{
         Gateway, authorize, forward_request_headers, forward_response_headers, timeout_error,
@@ -133,7 +133,7 @@ pub(crate) async fn relay_with_telemetry<S, E>(
 {
     let mut usage = crate::telemetry::WebSocketUsage::new(telemetry);
     let mut accumulator = crate::output::OutputAccumulator::default();
-    let mut efforts = EffortUpdates::default();
+    let mut rewrites = Rewrites::default();
     loop {
         let step = async {
             tokio::select! {
@@ -179,7 +179,7 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                                 }
                             }
                             // Still on Sign in with ChatGPT.
-                            let text = if codex.is_some() { efforts.rewrite(text) } else { text };
+                            let text = if codex.is_some() { rewrites.frame(text) } else { text };
                             usage.request(&text);
                             Upstream::Text(text.into())
                         },
@@ -199,7 +199,7 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                             let mut text = v.as_str().to_owned();
                             if let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) {
                                 usage.observe_at(&event, received_at);
-                                efforts.observe(&event);
+                                rewrites.observe(&event);
                             }
                             if public && let Ok(mut event) = serde_json::from_str::<serde_json::Value>(&text) && accumulator.observe(&mut event) { text = event.to_string(); }
                             Message::Text(text.into())
@@ -231,24 +231,21 @@ pub(crate) async fn relay_with_telemetry<S, E>(
     }
 }
 
-/// [`apply_effort_updates`] across the frames of a socket. Codex leaves
+/// [`rewrite_for_siwc`] across the frames of a socket. Codex leaves
 /// `reasoning.effort` at what the conversation began with, and a frame that
 /// continues a response carries no earlier items, so the effort of a rewritten
 /// request is kept for the frames that continue its response.
 #[derive(Default)]
-struct EffortUpdates {
+struct Rewrites {
     /// By `stream_id`, until the response of the request has an id.
     pending: HashMap<Option<String>, String>,
     /// By response id.
     answered: HashMap<String, String>,
 }
 
-impl EffortUpdates {
-    fn rewrite(&mut self, text: String) -> String {
-        if self.pending.is_empty()
-            && self.answered.is_empty()
-            && !text.contains("\"configuration_update\"")
-        {
+impl Rewrites {
+    fn frame(&mut self, text: String) -> String {
+        if self.pending.is_empty() && self.answered.is_empty() && !may_need_rewrite(&text) {
             return text;
         }
         let Ok(mut frame) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -262,16 +259,12 @@ impl EffortUpdates {
             .as_str()
             .and_then(|id| self.answered.get(id))
             .cloned();
-        match apply_effort_updates(&mut frame, inherited) {
-            Some(effort) => {
-                self.pending.insert(lane, effort);
-                frame.to_string()
-            }
-            None => {
-                self.pending.remove(&lane);
-                text
-            }
-        }
+        let (changed, effort) = rewrite_for_siwc(&mut frame, inherited);
+        match effort {
+            Some(effort) => self.pending.insert(lane, effort),
+            None => self.pending.remove(&lane),
+        };
+        if changed { frame.to_string() } else { text }
     }
 
     fn observe(&mut self, event: &serde_json::Value) {

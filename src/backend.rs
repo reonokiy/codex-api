@@ -503,11 +503,11 @@ impl Backend {
             // Only a native request can hold these items; the public adapter
             // accepts no such input.
             if let Some((body, _)) = &mut native
-                && body.get().contains("\"configuration_update\"")
+                && may_need_rewrite(body.get())
             {
                 let mut value: Value =
                     serde_json::from_str(body.get()).map_err(GatewayError::internal)?;
-                if apply_effort_updates(&mut value, None).is_some() {
+                if rewrite_for_siwc(&mut value, None).0 {
                     *body =
                         serde_json::value::to_raw_value(&value).map_err(GatewayError::internal)?;
                 }
@@ -680,19 +680,47 @@ impl Backend {
     }
 }
 
-/// Sign in with ChatGPT refuses `configuration_update` items, which change the
-/// reasoning effort from their place in the history on. Drops them and puts the
-/// last one's effort, or else `inherited`, into `reasoning.effort`. Returns what
-/// it put there.
-pub(crate) fn apply_effort_updates(body: &mut Value, inherited: Option<String>) -> Option<String> {
+/// Whether a body names an item [`rewrite_for_siwc`] may change. Most name none,
+/// and then there is nothing to parse.
+pub(crate) fn may_need_rewrite(body: &str) -> bool {
+    [
+        "\"configuration_update\"",
+        "\"agent_message\"",
+        "\"image_generation_call\"",
+    ]
+    .iter()
+    .any(|name| body.contains(name))
+}
+
+/// Puts what Sign in with ChatGPT refuses, and can be said another way, the way
+/// it accepts:
+///
+/// - a `configuration_update` item changes the reasoning effort from its place in
+///   the history on. It is dropped, and the last one's effort, or else
+///   `inherited`, becomes `reasoning.effort`;
+/// - an `agent_message` or `image_generation_call` item becomes a user message.
+///
+/// Returns whether the body changed, and the effort it put there.
+pub(crate) fn rewrite_for_siwc(
+    body: &mut Value,
+    inherited: Option<String>,
+) -> (bool, Option<String>) {
     let mut effort = inherited;
+    let mut changed = false;
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-        input.retain(|item| match item["reasoning"]["effort"].as_str() {
-            Some(update) if item["type"] == "configuration_update" => {
-                effort = Some(update.to_owned());
-                false
+        input.retain_mut(|item| {
+            if let Some(message) = as_user_message(item) {
+                *item = message;
+                changed = true;
             }
-            _ => true,
+            match item["reasoning"]["effort"].as_str() {
+                Some(update) if item["type"] == "configuration_update" => {
+                    effort = Some(update.to_owned());
+                    changed = true;
+                    false
+                }
+                _ => true,
+            }
         });
     }
     if let Some(effort) = &effort {
@@ -700,14 +728,67 @@ pub(crate) fn apply_effort_updates(body: &mut Value, inherited: Option<String>) 
             body["reasoning"] = json!({});
         }
         body["reasoning"]["effort"] = effort.as_str().into();
+        changed = true;
     }
-    effort
+    (changed, effort)
+}
+
+/// Whether [`as_user_message`] can say all of an item. Part of an agent message
+/// may be encrypted, which only the Codex login can read.
+fn fits_a_user_message(item: &Value) -> bool {
+    match item["type"].as_str() {
+        Some("agent_message") => {
+            item["author"].is_string()
+                && item["recipient"].is_string()
+                && item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().all(|part| part["type"] == "input_text"))
+        }
+        Some("image_generation_call") => item["result"].is_string(),
+        _ => false,
+    }
+}
+
+fn as_user_message(item: &Value) -> Option<Value> {
+    if !fits_a_user_message(item) {
+        return None;
+    }
+    let text = |text: String| json!({"type":"input_text","text":text});
+    let content = if item["type"] == "agent_message" {
+        let header = format!(
+            "Agent message from {} to {}:",
+            item["author"].as_str()?,
+            item["recipient"].as_str()?
+        );
+        let mut content = vec![text(header)];
+        content.extend(item["content"].as_array()?.iter().cloned());
+        content
+    } else {
+        let mut about = "An image generated earlier with image_generation".to_owned();
+        if let Some(prompt) = item["revised_prompt"].as_str() {
+            about = format!("{about}, from the prompt: {prompt}");
+        }
+        let mut content = vec![text(about)];
+        let image = item["result"].as_str()?;
+        if !image.is_empty() {
+            let kind = match image {
+                _ if image.starts_with("/9j/") => "jpeg",
+                _ if image.starts_with("UklGR") => "webp",
+                _ => "png",
+            };
+            content.push(json!({"type":"input_image",
+                "image_url":format!("data:image/{kind};base64,{image}")}));
+        }
+        content
+    };
+    Some(json!({"type":"message","role":"user","content":content}))
 }
 
 /// What in a Responses body Sign in with ChatGPT refuses and the Codex login
 /// accepts: the hosted image_generation tool, declared in `tools` or in a
-/// Responses Lite `additional_tools` item, and history that Codex keeps from
-/// image generation and multi-agent messages.
+/// Responses Lite `additional_tools` item, and encrypted content in multi-agent
+/// messages and function call output. [`rewrite_for_siwc`] takes care of the
+/// rest of what it refuses.
 pub(crate) fn refused_by_siwc(body: &str) -> Option<&'static str> {
     // Most bodies name none of these, and then there is nothing to parse.
     if ![
@@ -736,8 +817,9 @@ pub(crate) fn refused_by_siwc(body: &str) -> Option<&'static str> {
         .iter()
         .find_map(|item| match item["type"].as_str()? {
             "additional_tools" => hosted(&item["tools"]).then_some(TOOL),
-            "image_generation_call" => Some("image_generation_call items"),
-            "agent_message" => Some("agent_message items"),
+            "image_generation_call" => (!fits_a_user_message(item))
+                .then_some("image_generation_call items without an image"),
+            "agent_message" => (!fits_a_user_message(item)).then_some("encrypted agent messages"),
             "function_call_output" => item["output"]
                 .as_array()?
                 .iter()

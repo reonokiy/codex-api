@@ -244,10 +244,9 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
     let history = |item: Value| json!({"model":"gpt-5.1","stream":true,"input":[item]});
     let agent = history(
         json!({"type":"agent_message","author":"/root","recipient":"/root/a",
-        "content":[{"type":"input_text","text":"done"}]}),
+        "content":[{"type":"input_text","text":"Payload:"},
+            {"type":"encrypted_content","encrypted_content":"x"}]}),
     );
-    let image =
-        history(json!({"type":"image_generation_call","status":"completed","result":"aGk="}));
     let encrypted = history(json!({"type":"function_call_output","call_id":"c",
         "output":[{"type":"encrypted_content","encrypted_content":"x"}]}));
     // Encrypted reasoning is in nearly every Codex request and stays on SIWC.
@@ -273,7 +272,7 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
         siwc: Some(siwc),
     };
     let (gateway_url, gateway) = serve(backend).await;
-    for body in [&request, &lite, &agent, &image, &encrypted, &reasoning] {
+    for body in [&request, &lite, &agent, &encrypted, &reasoning] {
         client
             .post(format!("{gateway_url}/codex/responses"))
             .json(body)
@@ -302,9 +301,9 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
     {
         let tokens = tokens.lock().unwrap();
         let siwc: Vec<_> = tokens.iter().map(|token| token == "Bearer siwc").collect();
-        // Five HTTP requests on Codex and the reasoning one on SIWC, then the socket
+        // Four HTTP requests on Codex and the reasoning one on SIWC, then the socket
         // moves over at its second frame.
-        let http = [false, false, false, false, false, true];
+        let http = [false, false, false, false, true];
         assert_eq!(
             siwc,
             [&http[..], &[true, false, false]].concat(),
@@ -328,7 +327,7 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
         let reply = socket.next().await.unwrap().unwrap();
         assert!(reply.to_text().unwrap().contains(expected), "{reply}");
     }
-    assert_eq!(tokens.lock().unwrap().len(), 10);
+    assert_eq!(tokens.lock().unwrap().len(), 9);
     assert_ne!(tokens.lock().unwrap().last().unwrap(), "Bearer siwc");
     gateway.abort();
 
@@ -369,13 +368,13 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
         panic!("{reply}");
     };
     assert_eq!(u16::from(close.code), 1009);
-    assert_eq!(tokens.lock().unwrap().len(), 10);
+    assert_eq!(tokens.lock().unwrap().len(), 9);
     gateway.abort();
     upstream.abort();
 }
 
 #[tokio::test]
-async fn effort_changes_reach_siwc_as_the_request_effort() {
+async fn what_siwc_can_be_told_another_way_stays_on_it() {
     let received = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let seen = received.clone();
     let upstream = Router::new().route(
@@ -498,6 +497,36 @@ async fn effort_changes_reach_siwc_as_the_request_effort() {
         assert_eq!(sent["input"], with_image_tool["input"]);
         assert_eq!(sent["reasoning"], with_image_tool["reasoning"]);
     }
+
+    let agent = json!({"type":"agent_message","id":"am_1","author":"/root/a","recipient":"/root",
+        "content":[{"type":"input_text","text":"done"}]});
+    let image = json!({"type":"image_generation_call","id":"ig_1","status":"completed",
+        "revised_prompt":"a cat","result":"/9j/AA=="});
+    client
+        .post(format!("{gateway_url}/codex/responses"))
+        .json(&body(json!([agent, image])))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let (token, sent) = received.lock().unwrap().last().unwrap().clone();
+    assert_eq!(token, "Bearer siwc");
+    assert_eq!(
+        sent["input"],
+        json!([
+            {"type":"message","role":"user","content":[
+                {"type":"input_text","text":"Agent message from /root/a to /root:"},
+                {"type":"input_text","text":"done"}]},
+            {"type":"message","role":"user","content":[
+                {"type":"input_text",
+                    "text":"An image generated earlier with image_generation, from the prompt: a cat"},
+                {"type":"input_image","image_url":"data:image/jpeg;base64,/9j/AA=="}]},
+        ])
+    );
 
     let socket_url = format!("{}/codex/responses", gateway_url.replacen("http", "ws", 1));
     let (mut socket, _) = tokio_tungstenite::connect_async(socket_url).await.unwrap();

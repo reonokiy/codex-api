@@ -61,8 +61,7 @@ with any of them goes out on the Codex login:
 
 - the hosted `image_generation` tool, declared in `tools` or in a Responses Lite
   `additional_tools` item;
-- `image_generation_call` and `agent_message` input items;
-- `encrypted_content` in a `function_call_output`.
+- `encrypted_content` in an `agent_message` or a `function_call_output`.
 
 Codex keeps these items in the conversation history, so every later request of
 that conversation goes out on the Codex login too. A WebSocket connection moves
@@ -71,11 +70,16 @@ continues a response (`previous_response_id`), which the Codex login has not
 seen, the gateway answers `previous_response_not_found` and the client sends the
 full history. The gateway logs each move with what caused it.
 
-Sign in with ChatGPT also refuses `configuration_update` input items, which
-change the reasoning effort in the middle of a conversation. These stay on Sign
-in with ChatGPT: the gateway takes the items out and sends the last one's effort
-as the request's `reasoning.effort`. On a WebSocket, a frame that continues such
-a response gets the same effort.
+Sign in with ChatGPT also refuses some input items that it can be told another
+way. Requests with these stay on Sign in with ChatGPT:
+
+- `configuration_update` items change the reasoning effort in the middle of a
+  conversation. The gateway takes them out and sends the last one's effort as the
+  request's `reasoning.effort`. On a WebSocket, a frame that continues such a
+  response gets the same effort;
+- an `agent_message` in plain text becomes a user message that says who sent it
+  to whom;
+- an `image_generation_call` becomes a user message with the image.
 
 Apart from that, request and response bodies, `usage` (including cached and
 cache-write tokens), `prompt_cache_key`, session headers and `x-codex-turn-state`
