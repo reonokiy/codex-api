@@ -65,8 +65,10 @@ with any of them goes out on the Codex login:
 
 Codex keeps these items in the conversation history, so every later request of
 that conversation goes out on the Codex login too. A WebSocket connection moves
-to the Codex login at the first such request and stays there. The gateway logs
-each move with what caused it.
+to the Codex login at the first such request and stays there. If that request
+continues a response (`previous_response_id`), which the Codex login has not
+seen, the gateway answers `previous_response_not_found` and the client sends the
+full history. The gateway logs each move with what caused it.
 
 Request and response bodies, `usage` (including cached and cache-write tokens),
 `prompt_cache_key`, session headers and `x-codex-turn-state` pass through as they

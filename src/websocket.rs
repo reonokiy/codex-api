@@ -152,7 +152,17 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                             } else { v.as_str().to_owned() };
                             if let Some(connect) = codex.as_mut() && let Some(refused) = refused_by_siwc(&text) {
                                 match connect(refused).await {
-                                    Ok(connected) => { upstream = connected; codex = None; }
+                                    Ok(connected) => {
+                                        upstream = connected;
+                                        codex = None;
+                                        // The new upstream has not seen the response this frame
+                                        // continues. Codex answers this code by sending the whole
+                                        // history.
+                                        if continues_a_response(&text) {
+                                            let event=serde_json::json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"previous_response_not_found","message":"The connection moved to the Codex login; send the full history."}});
+                                            return client.send(Message::Text(event.to_string().into())).await.is_ok();
+                                        }
+                                    }
                                     Err(error) => {
                                         let event=serde_json::json!({"type":"error","status":error.status.as_u16(),"error":error.payload()["error"]});
                                         return client.send(Message::Text(event.to_string().into())).await.is_ok();
@@ -205,6 +215,11 @@ pub(crate) async fn relay_with_telemetry<S, E>(
             }
         }
     }
+}
+
+fn continues_a_response(frame: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(frame)
+        .is_ok_and(|frame| frame["previous_response_id"].is_string())
 }
 
 fn adapt_public_request(

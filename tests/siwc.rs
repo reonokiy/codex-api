@@ -314,6 +314,25 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
             "{tokens:?}"
         );
     }
+    // A frame that continues a response of the first upstream is not forwarded: the
+    // client is told to send the whole history, which then goes on the Codex login.
+    let socket_url = format!("{}/codex/responses", gateway_url.replacen("http", "ws", 1));
+    let (mut socket, _) = tokio_tungstenite::connect_async(socket_url).await.unwrap();
+    let mut incremental = agent.clone();
+    incremental["type"] = "response.create".into();
+    incremental["previous_response_id"] = "r".into();
+    let mut full = agent.clone();
+    full["type"] = "response.create".into();
+    for (frame, expected) in [
+        (incremental, "previous_response_not_found"),
+        (full, "response.completed"),
+    ] {
+        socket.send(frame.to_string().into()).await.unwrap();
+        let reply = socket.next().await.unwrap().unwrap();
+        assert!(reply.to_text().unwrap().contains(expected), "{reply}");
+    }
+    assert_eq!(tokens.lock().unwrap().len(), 11);
+    assert_ne!(tokens.lock().unwrap().last().unwrap(), "Bearer siwc");
     gateway.abort();
 
     // Without a Codex login the gateway says so and sends nothing upstream.
@@ -336,7 +355,7 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
             .unwrap()
             .contains("codex login")
     );
-    assert_eq!(tokens.lock().unwrap().len(), 10);
+    assert_eq!(tokens.lock().unwrap().len(), 11);
     gateway.abort();
     upstream.abort();
 }
