@@ -12,6 +12,7 @@ pub mod request;
 mod search;
 pub mod server;
 pub mod settings;
+pub mod siwc;
 pub mod standalone;
 pub mod telemetry;
 mod tools;

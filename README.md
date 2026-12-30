@@ -72,6 +72,12 @@ print(response.output_text)
 Use Responses instead of Chat Completions. Supported parameters and account
 requirements vary by endpoint; see the [API reference](docs/index.md).
 
+### Sign in with ChatGPT
+
+Run `codex-api-gateway siwc login` (or `siwc import`) to send Responses and
+models through your ChatGPT plan on `api.openai.com`, keeping the Codex login
+for usage and other account APIs. See [Sign in with ChatGPT](docs/siwc.md).
+
 ### Claude Code through Magpie
 
 Magpie converts Claude Code's Anthropic requests to this gateway's Responses API.

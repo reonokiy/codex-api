@@ -30,6 +30,7 @@ async fn backend(app: Router) -> (Backend, tokio::task::JoinHandle<()>) {
             subscription_only: false,
             compression: false,
             agent_identity_policy: codex_login::AgentIdentityAuthPolicy::JwtOnly,
+            siwc: None,
         },
         task,
     )

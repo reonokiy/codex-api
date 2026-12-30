@@ -343,6 +343,7 @@ impl Harness {
             subscription_only: subscription,
             compression: subscription,
             agent_identity_policy: codex_login::AgentIdentityAuthPolicy::JwtOnly,
+            siwc: None,
         };
         let models = codex_models_manager::bundled_models_response()
             .unwrap()

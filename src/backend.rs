@@ -1,5 +1,6 @@
 use crate::{
     error::GatewayError,
+    siwc::{Bearer, Siwc},
     transport::{TapTransport, WireEvent},
 };
 use codex_api::{
@@ -13,6 +14,7 @@ use codex_login::{
     },
 };
 use codex_model_provider::SharedModelProvider;
+use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::protocol::SessionSource;
 use futures::StreamExt;
 use std::sync::{Arc, OnceLock};
@@ -29,7 +31,13 @@ pub struct Backend {
     pub subscription_only: bool,
     pub compression: bool,
     pub agent_identity_policy: codex_login::AgentIdentityAuthPolicy,
+    /// When signed in, Responses and the model catalog use this login on
+    /// `platform_base_url`; every other endpoint keeps the Codex login.
+    pub siwc: Option<Siwc>,
 }
+
+type Adapted = Option<(ResponsesApiRequest, String)>;
+type Native = Option<(Box<serde_json::value::RawValue>, http::HeaderMap)>;
 
 pub struct RunningResponse {
     pub events: mpsc::Receiver<WireEvent>,
@@ -55,6 +63,34 @@ impl Backend {
             })
             .await
             .map_err(GatewayError::internal)
+    }
+
+    fn platform_provider(&self) -> Result<codex_api::Provider, GatewayError> {
+        ModelProviderInfo::create_openai_provider(Some(self.platform_base_url.clone()))
+            .to_api_provider(None)
+            .map_err(GatewayError::internal)
+    }
+
+    /// The token and its header, refreshed first if expiring or `rejected`.
+    async fn siwc_auth(
+        &self,
+        siwc: &Siwc,
+        rejected: Option<&str>,
+    ) -> Result<(String, Arc<Bearer>), GatewayError> {
+        let token = siwc
+            .access_token(&self.factory, &self.auth_base_url, rejected)
+            .await
+            .map_err(|error| {
+                tracing::error!(error = %format!("{error:#}"), "Sign in with ChatGPT failed");
+                GatewayError {
+                    upstream_response: None,
+                    status: http::StatusCode::UNAUTHORIZED,
+                    code: "authentication_error",
+                    message: "Sign in with ChatGPT is unavailable; see the gateway log".into(),
+                }
+            })?;
+        let bearer = Bearer::shared(&token).map_err(GatewayError::internal)?;
+        Ok((token, bearer))
     }
 
     pub async fn start(
@@ -88,6 +124,32 @@ impl Backend {
         endpoint: &str,
         query: Option<&str>,
     ) -> Result<(codex_websocket_client::WebSocketConnection, http::HeaderMap), GatewayError> {
+        if endpoint == "/responses"
+            && let Some(siwc) = &self.siwc
+        {
+            let mut rejected = None;
+            loop {
+                let (token, bearer) = self.siwc_auth(siwc, rejected.as_deref()).await?;
+                let client =
+                    codex_api::ResponsesWebsocketClient::new(self.platform_provider()?, bearer);
+                match client
+                    .connect_raw_with_query(
+                        &self.factory,
+                        headers.clone(),
+                        codex_login::default_client::default_headers(),
+                        endpoint,
+                        query,
+                    )
+                    .await
+                {
+                    Ok((socket, response)) => return Ok((socket, response.headers().clone())),
+                    Err(error) if rejected.is_none() && unauthorized(&error) => {
+                        rejected = Some(token);
+                    }
+                    Err(error) => return Err(GatewayError::from_api(error)),
+                }
+            }
+        }
         let mut recovery = self.auth.unauthorized_recovery();
         let original = self.provider.auth().await.ok_or_else(GatewayError::auth)?;
         let account = (original.get_account_id(), original.get_chatgpt_user_id());
@@ -174,6 +236,30 @@ impl Backend {
         version: &str,
         headers: http::HeaderMap,
     ) -> Result<(bytes::Bytes, Option<String>), GatewayError> {
+        if let Some(siwc) = &self.siwc {
+            let mut rejected = None;
+            loop {
+                let (token, bearer) = self.siwc_auth(siwc, rejected.as_deref()).await?;
+                let resolved = self.platform_provider()?;
+                let url =
+                    codex_api::ModelsClient::<ReqwestTransport>::request_url(&resolved, version);
+                let client = codex_api::ModelsClient::new(
+                    self.api_transport().await?.clone(),
+                    resolved,
+                    bearer,
+                );
+                match client
+                    .list_models_raw(url, headers.clone(), Some(16 * 1024 * 1024))
+                    .await
+                {
+                    Ok(result) => return Ok(result),
+                    Err(error) if rejected.is_none() && unauthorized(&error) => {
+                        rejected = Some(token);
+                    }
+                    Err(error) => return Err(GatewayError::from_api(error)),
+                }
+            }
+        }
         let mut recovery = self.auth.unauthorized_recovery();
         let original = self.provider.auth().await.ok_or_else(GatewayError::auth)?;
         let account = (original.get_account_id(), original.get_chatgpt_user_id());
@@ -313,9 +399,36 @@ impl Backend {
 
     async fn start_inner(
         &self,
-        adapted: Option<(ResponsesApiRequest, String)>,
-        native: Option<(Box<serde_json::value::RawValue>, http::HeaderMap)>,
+        adapted: Adapted,
+        native: Native,
     ) -> Result<RunningResponse, GatewayError> {
+        if let Some(siwc) = &self.siwc {
+            let mut rejected = None;
+            loop {
+                let (token, bearer) = self.siwc_auth(siwc, rejected.as_deref()).await?;
+                let compression = if self.compression {
+                    Compression::Zstd
+                } else {
+                    Compression::None
+                };
+                match self
+                    .send(
+                        self.platform_provider()?,
+                        bearer,
+                        compression,
+                        &adapted,
+                        &native,
+                    )
+                    .await?
+                {
+                    Ok(running) => return Ok(running),
+                    Err(error) if rejected.is_none() && unauthorized(&error) => {
+                        rejected = Some(token);
+                    }
+                    Err(error) => return Err(GatewayError::from_api(error)),
+                }
+            }
+        }
         let mut recovery = self.auth.unauthorized_recovery();
         let original = self.provider.auth().await.ok_or_else(GatewayError::auth)?;
         let account = (original.get_account_id(), original.get_chatgpt_user_id());
@@ -346,88 +459,20 @@ impl Backend {
                 .map_err(GatewayError::internal)?
                 .auth;
             // Share connection pools across requests while resolving credentials per attempt.
-            let http = self.api_transport().await?;
+            self.api_transport().await?;
             if *auth_changes.borrow() != revision {
                 continue;
             }
-            let (sender, receiver) = mpsc::channel(8);
-            let response_headers = Arc::new(OnceLock::new());
-            let transport = TapTransport {
-                response_headers: response_headers.clone(),
-                inner: http.clone(),
-                sender,
-            };
-            let client = ResponsesClient::new(transport, resolved, api_auth);
             let compression = if self.compression && auth.uses_codex_backend() {
                 Compression::Zstd
             } else {
                 Compression::None
             };
-            let result = if let Some((body, headers)) = &native {
-                client
-                    .stream_raw_json(
-                        body,
-                        headers.clone(),
-                        compression,
-                        Some(Arc::new(OnceLock::new())),
-                    )
-                    .await
-            } else {
-                let (request, session_id) = adapted.as_ref().expect("one request variant");
-                let mut headers = http::HeaderMap::new();
-                let routing_hint = match &request.service_tier {
-                    Some(tier) => format!("model={};tier={tier}", request.model),
-                    None => format!("model={}", request.model),
-                };
-                headers.insert(
-                    "x-codex-routing-hint",
-                    http::HeaderValue::from_str(&routing_hint).map_err(GatewayError::internal)?,
-                );
-                let options = ResponsesOptions {
-                    session_id: Some(session_id.clone()),
-                    thread_id: Some(session_id.clone()),
-                    session_source: Some(SessionSource::Exec),
-                    extra_headers: headers,
-                    compression,
-                    tool_results: Vec::new(),
-                    turn_state: Some(Arc::new(OnceLock::new())),
-                };
-                client.stream_request(request.clone(), options).await
-            };
-            // Drop the client so only the active byte stream holds the raw-event sender.
-            drop(client);
-            match result {
-                Ok(mut parsed) => {
-                    let (finished_tx, finished) = oneshot::channel();
-                    let observer = tokio::spawn(async move {
-                        let mut completed = false;
-                        while let Some(event) = parsed.next().await {
-                            match event {
-                                Ok(codex_api::ResponseEvent::Completed { .. }) => {
-                                    completed = true;
-                                    break;
-                                }
-                                Ok(_) => {}
-                                Err(e) => {
-                                    let _ = finished_tx.send(Err(e.to_string()));
-                                    return;
-                                }
-                            }
-                        }
-                        let result = if completed {
-                            Ok(())
-                        } else {
-                            Err("stream closed before response.completed".into())
-                        };
-                        let _ = finished_tx.send(result);
-                    });
-                    return Ok(RunningResponse {
-                        headers: response_headers.get().cloned().unwrap_or_default(),
-                        events: receiver,
-                        finished,
-                        observer,
-                    });
-                }
+            match self
+                .send(resolved, api_auth, compression, &adapted, &native)
+                .await?
+            {
+                Ok(running) => return Ok(running),
                 Err(ApiError::Transport(ref error))
                     if self.provider.is_recoverable_auth_error(error) && recovery.has_next() =>
                 {
@@ -437,4 +482,98 @@ impl Backend {
             }
         }
     }
+
+    /// One upstream attempt. The inner error lets the caller recover authentication.
+    async fn send(
+        &self,
+        provider: codex_api::Provider,
+        auth: codex_api::SharedAuthProvider,
+        compression: Compression,
+        adapted: &Adapted,
+        native: &Native,
+    ) -> Result<Result<RunningResponse, ApiError>, GatewayError> {
+        let http = self.api_transport().await?;
+        let (sender, receiver) = mpsc::channel(8);
+        let response_headers = Arc::new(OnceLock::new());
+        let transport = TapTransport {
+            response_headers: response_headers.clone(),
+            inner: http.clone(),
+            sender,
+        };
+        let client = ResponsesClient::new(transport, provider, auth);
+        let result = if let Some((body, headers)) = native {
+            client
+                .stream_raw_json(
+                    body,
+                    headers.clone(),
+                    compression,
+                    Some(Arc::new(OnceLock::new())),
+                )
+                .await
+        } else {
+            let (request, session_id) = adapted.as_ref().expect("one request variant");
+            let mut headers = http::HeaderMap::new();
+            let routing_hint = match &request.service_tier {
+                Some(tier) => format!("model={};tier={tier}", request.model),
+                None => format!("model={}", request.model),
+            };
+            headers.insert(
+                "x-codex-routing-hint",
+                http::HeaderValue::from_str(&routing_hint).map_err(GatewayError::internal)?,
+            );
+            let options = ResponsesOptions {
+                session_id: Some(session_id.clone()),
+                thread_id: Some(session_id.clone()),
+                session_source: Some(SessionSource::Exec),
+                extra_headers: headers,
+                compression,
+                tool_results: Vec::new(),
+                turn_state: Some(Arc::new(OnceLock::new())),
+            };
+            client.stream_request(request.clone(), options).await
+        };
+        // Drop the client so only the active byte stream holds the raw-event sender.
+        drop(client);
+        let mut parsed = match result {
+            Ok(parsed) => parsed,
+            Err(error) => return Ok(Err(error)),
+        };
+        let (finished_tx, finished) = oneshot::channel();
+        let observer = tokio::spawn(async move {
+            let mut completed = false;
+            while let Some(event) = parsed.next().await {
+                match event {
+                    Ok(codex_api::ResponseEvent::Completed { .. }) => {
+                        completed = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = finished_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                }
+            }
+            let result = if completed {
+                Ok(())
+            } else {
+                Err("stream closed before response.completed".into())
+            };
+            let _ = finished_tx.send(result);
+        });
+        Ok(Ok(RunningResponse {
+            headers: response_headers.get().cloned().unwrap_or_default(),
+            events: receiver,
+            finished,
+            observer,
+        }))
+    }
+}
+
+fn unauthorized(error: &ApiError) -> bool {
+    matches!(
+        error,
+        ApiError::Transport(codex_api::TransportError::Http { status, .. })
+            if *status == http::StatusCode::UNAUTHORIZED
+    )
 }

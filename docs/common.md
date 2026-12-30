@@ -30,7 +30,8 @@ Models and health checks do not occupy generation slots. Images, standalone sear
 When no credentials and no `auth.json` exist in `CODEX_HOME`, the executable
 starts the pinned Codex library's device code flow. The login URL and one-time
 code appear in container logs; no browser, shell or inbound callback is needed
-in the container. Enable device code login in your ChatGPT security settings
+in the container. A [Sign in with ChatGPT](siwc.md) login is enough to start,
+so a gateway with `siwc.json` does not prompt. Enable device code login in your ChatGPT security settings
 or workspace permissions first; see [OpenAI's authentication guide](https://developers.openai.com/codex/auth).
 
 Login has a 10-minute deadline, including the code request and token exchange.

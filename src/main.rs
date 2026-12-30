@@ -1,10 +1,12 @@
 use anyhow::{Context, bail};
 use axum::serve::ListenerExt;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use codex_api_gateway::{
     server::{Gateway, router},
     settings::load_backend_with_device_login,
+    siwc::{Credential, Siwc},
 };
+use codex_http_client::{HttpClientFactory, OutboundProxyPolicy};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Parser)]
@@ -13,9 +15,11 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
     about = "Responses API gateway using pinned Codex Rust libraries"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     #[arg(long, default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
-    #[arg(long, env = "CODEX_HOME")]
+    #[arg(long, env = "CODEX_HOME", global = true)]
     codex_home: Option<PathBuf>,
     #[arg(long, default_value_t=4, value_parser=clap::value_parser!(u16).range(1..))]
     max_concurrency: u16,
@@ -30,6 +34,48 @@ struct Args {
         default_value_t = false)]
     restricted_api: bool,
 }
+#[derive(Subcommand)]
+enum Command {
+    /// Sign in with ChatGPT: send Responses and models on your ChatGPT plan.
+    Siwc {
+        #[command(subcommand)]
+        action: SiwcAction,
+    },
+}
+#[derive(Subcommand)]
+enum SiwcAction {
+    /// Sign in with a browser and store the login in CODEX_HOME/siwc.json.
+    Login,
+    /// Store an existing login: OpenAI's credential record or pi's auth.json.
+    Import {
+        /// JSON file; standard input when omitted or `-`.
+        file: Option<PathBuf>,
+    },
+}
+
+async fn siwc(home: PathBuf, action: SiwcAction) -> anyhow::Result<()> {
+    tokio::fs::create_dir_all(&home)
+        .await
+        .context("creating CODEX_HOME")?;
+    let siwc = Siwc::new(&home);
+    match action {
+        SiwcAction::Login => {
+            let factory = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
+            siwc.login(&factory, "https://auth.openai.com").await?;
+        }
+        SiwcAction::Import { file } => {
+            let json = match file.filter(|path| path.as_os_str() != "-") {
+                Some(path) => std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?,
+                None => std::io::read_to_string(std::io::stdin()).context("reading stdin")?,
+            };
+            siwc.save(&Credential::import(&json)?).await?;
+        }
+    }
+    eprintln!("Saved. Restart the gateway to use this login.");
+    Ok(())
+}
+
 fn parse_request_bytes(value: &str) -> Result<usize, String> {
     let bytes = value.parse::<usize>().map_err(|e| e.to_string())?;
     if bytes == 0 || bytes > isize::MAX as usize {
@@ -47,6 +93,20 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
+    let home = |codex_home: Option<PathBuf>| {
+        anyhow::Ok(match codex_home {
+            Some(path) => path,
+            None => PathBuf::from(
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .context("set CODEX_HOME")?,
+            )
+            .join(".codex"),
+        })
+    };
+    if let Some(Command::Siwc { action }) = args.command {
+        return siwc(home(args.codex_home)?, action).await;
+    }
     let key = std::env::var("CODEX_GATEWAY_API_KEY").ok();
     if key.as_ref().is_some_and(|v| v.trim().is_empty()) {
         bail!("CODEX_GATEWAY_API_KEY must not be empty");
@@ -54,16 +114,7 @@ async fn main() -> anyhow::Result<()> {
     if !args.listen.ip().is_loopback() && key.is_none() {
         bail!("Set CODEX_GATEWAY_API_KEY before listening outside loopback");
     }
-    let home = match args.codex_home {
-        Some(path) => path,
-        None => PathBuf::from(
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .context("set CODEX_HOME")?,
-        )
-        .join(".codex"),
-    };
-    let backend = load_backend_with_device_login(home).await?;
+    let backend = load_backend_with_device_login(home(args.codex_home)?).await?;
     let timeout = Duration::from_secs(args.timeout_seconds);
     let models = backend
         .model_catalog(timeout.min(Duration::from_secs(30)))

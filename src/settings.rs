@@ -1,4 +1,4 @@
-use crate::backend::Backend;
+use crate::{backend::Backend, siwc::Siwc};
 use anyhow::{Context, bail};
 use codex_config::config_toml::ConfigToml;
 use codex_http_client::{HttpClientFactory, OutboundProxyPolicy};
@@ -20,6 +20,7 @@ pub async fn load_backend_with_device_login(codex_home: PathBuf) -> anyhow::Resu
 
 async fn load_backend_inner(codex_home: PathBuf, device_login: bool) -> anyhow::Result<Backend> {
     let codex_home = std::path::absolute(codex_home)?;
+    let siwc = Siwc::open(&codex_home).await?;
     let stack = codex_config::loader::load_config_layers_state(
         codex_exec_server::LOCAL_FS.as_ref(),
         &codex_home,
@@ -80,7 +81,8 @@ async fn load_backend_inner(codex_home: PathBuf, device_login: bool) -> anyhow::
     };
     auth_config.validate()?;
     let mut auth = AuthManager::shared_from_auth_config(auth_config.clone(), false).await?;
-    if device_login && auth.auth_cached().is_none() {
+    // A Sign in with ChatGPT login is enough to start; never prompt over one.
+    if device_login && siwc.is_none() && auth.auth_cached().is_none() {
         // Never replace an existing, unreadable or invalid credential file with a new login.
         match tokio::fs::symlink_metadata(auth_config.codex_home.join("auth.json")).await {
             Ok(_) => bail!(
@@ -93,13 +95,17 @@ async fn load_backend_inner(codex_home: PathBuf, device_login: bool) -> anyhow::
         login_with_timeout(opts, DEVICE_LOGIN_TIMEOUT).await?;
         auth = AuthManager::shared_from_auth_config(auth_config, false).await?;
     }
-    let cached = auth
-        .auth_cached()
-        .context("No Codex login found. Run `codex login` with this CODEX_HOME first.")?;
-    if !cached.is_chatgpt_auth() {
-        bail!(
+    match auth.auth_cached() {
+        Some(cached) if !cached.is_chatgpt_auth() => bail!(
             "This gateway requires a ChatGPT Codex login; current credentials are not subscription login credentials."
-        );
+        ),
+        None if siwc.is_none() => {
+            bail!("No Codex login found. Run `codex login` with this CODEX_HOME first.")
+        }
+        None => tracing::info!(
+            "Using Sign in with ChatGPT without a Codex login; only Responses and models work"
+        ),
+        Some(_) => {}
     }
     let provider = create_model_provider(
         ModelProviderInfo::create_openai_provider(None),
@@ -120,6 +126,7 @@ async fn load_backend_inner(codex_home: PathBuf, device_login: bool) -> anyhow::
         } else {
             codex_login::AgentIdentityAuthPolicy::JwtOnly
         },
+        siwc,
     })
 }
 

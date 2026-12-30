@@ -1,0 +1,76 @@
+# Sign in with ChatGPT
+
+The gateway can send its data requests through
+[Sign in with ChatGPT plan usage](https://developers.openai.com/siwc/token-sharing-open-source):
+an OAuth login whose access token goes to `api.openai.com/v1`, instead of the
+Codex login on `chatgpt.com/backend-api/codex`. Read OpenAI's
+[terms](https://openai.com/policies/sign-in-with-chatgpt-terms) first; they
+limit who may use a login and for what.
+
+## Sign in
+
+The login is stored in `CODEX_HOME/siwc.json` (`/data/siwc.json` in the image).
+Restart the gateway after signing in or importing.
+
+Interactive:
+
+```sh
+docker run -it --rm -v "$HOME/.codex:/data" --user "$(id -u):$(id -g)" \
+  ghcr.io/reonokiy/codex-api:latest siwc login
+```
+
+Open the printed address in any browser. OpenAI only redirects to
+`http://127.0.0.1:1455`, so on a remote gateway the final page fails to load:
+copy its full address from the browser and paste it into the terminal. There is
+no device code flow for Sign in with ChatGPT.
+
+Import a login made elsewhere, either OpenAI's
+[credential record](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+or the pi agent's `auth.json` after `Sign in with ChatGPT`:
+
+```sh
+docker run -i --rm -v "$HOME/.codex:/data" --user "$(id -u):$(id -g)" \
+  ghcr.io/reonokiy/codex-api:latest siwc import < auth.json
+```
+
+Refresh tokens are single use: each refresh returns a replacement and the old
+one stops working. After importing, let only the gateway use that login, and
+remove it from where it came from. Run one gateway per `siwc.json`.
+
+## What uses which login
+
+With `siwc.json` present:
+
+| Sign in with ChatGPT | Codex login (`auth.json`) |
+| --- | --- |
+| `/v1/responses`, `/codex/responses`, `/backend-api/codex/responses` (HTTP and WebSocket) | Usage, limits and every other account API |
+| `/v1/responses/compact` and its aliases | Images, search, audio transcription |
+| `/v1/models` and its aliases | Files, realtime, native proxy routes |
+
+The Codex login is optional. Without it the gateway starts on `siwc.json` alone
+and the right-hand column answers 401. With it, use the same ChatGPT account so
+the usage APIs describe the account that serves the requests.
+
+Request and response bodies, `usage` (including cached and cache-write tokens),
+`prompt_cache_key`, session headers and `x-codex-turn-state` pass through as they
+do on the Codex login.
+
+## Differences from the Codex login
+
+These come from the upstream and are returned unchanged:
+
+- The hosted `image_generation` tool is rejected
+  (`subscription_sharing_unsupported_capability`). Image endpoints still work,
+  on the Codex login.
+- Usage limits use their own error codes, for example
+  `subscription_sharing_usage_limit_exceeded`.
+- Responses carry no `x-codex-*` rate limit headers.
+- Parameters such as `temperature`, `top_p`, `metadata`, `user` and
+  `previous_response_id` over HTTP are rejected, so a native client that sends
+  them gets that error. The public `/v1/responses` adapter does not send any of
+  them upstream.
+
+## Errors
+
+A `401` with `Sign in with ChatGPT is unavailable` means the login could not be
+refreshed; the reason is in the gateway log. Sign in again.
