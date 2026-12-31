@@ -541,6 +541,8 @@ impl UsageGuard {
             || self.operation != "responses"
             || model == "unknown"
             || model == "codex-auto-review"
+            // Codex shows gpt-reserve as "Luna Reserve".
+            || model == "gpt-reserve"
             || model.contains("luna")
         {
             return;
@@ -1223,6 +1225,7 @@ mod tests {
                 ("gpt-6.3-astra", "x-models-etag"),
                 ("gpt-6.2-sol", "X-Codex-Safety-Buffering-Faster-Model"),
                 ("gpt-6-luna", "x-models-etag"),
+                ("gpt-reserve", "x-models-etag"),
             ] {
                 socket.request(
                     &json!({"type":"response.create","model":model,"stream_id":model}).to_string(),
