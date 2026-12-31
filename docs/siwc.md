@@ -10,19 +10,47 @@ limit who may use a login and for what.
 ## Sign in
 
 The login is stored in `CODEX_HOME/siwc.json` (`/data/siwc.json` in the image).
-Restart the gateway after signing in or importing.
 
-Interactive:
+### In the gateway
+
+A gateway needs one login, either this one or the Codex one. With `siwc.json` or
+`auth.json` present it starts and serves, and asks for nothing.
+
+With neither, it asks for both at once in `docker logs -f codex-api`: the Codex
+[device code](common.md#startup-login) and an address for Sign in with ChatGPT.
+Complete either one and the gateway starts.
+
+For Sign in with ChatGPT, open the address in any browser and sign in. OpenAI
+only redirects to `http://127.0.0.1:1455`, so unless the gateway runs on the same
+machine as the browser, the final page fails to load. Copy its full address and
+send it to the gateway:
+
+```sh
+curl -H "Authorization: Bearer $CODEX_GATEWAY_API_KEY" \
+  --data-raw 'http://127.0.0.1:1455/auth/callback?code=...' \
+  http://127.0.0.1:8080/siwc/callback
+```
+
+The answer names the account, or says why the address did not do; the printed
+address stays valid until one does. Until a login is there, `/siwc/callback` is
+all the gateway serves: every other request, `/healthz` included, answers 503.
+
+The gateway also asks, while it keeps running, when the stored Sign in with
+ChatGPT login is refused for good: the refresh token was revoked, expired or used
+elsewhere. It prints a new address at the first request that finds out, and
+requests that need the login answer 401 until the callback arrives.
+
+To add this login to a gateway that has a Codex login, use the command below.
+
+### With the command
 
 ```sh
 docker run -it --rm -v "$HOME/.codex:/data" --user "$(id -u):$(id -g)" \
   ghcr.io/reonokiy/codex-api:latest siwc login
 ```
 
-Open the printed address in any browser. OpenAI only redirects to
-`http://127.0.0.1:1455`, so on a remote gateway the final page fails to load:
-copy its full address from the browser and paste it into the terminal. There is
-no device code flow for Sign in with ChatGPT.
+It prints the same address; paste the callback address into the terminal. There
+is no device code flow for Sign in with ChatGPT.
 
 Import a login made elsewhere, either OpenAI's
 [credential record](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
@@ -33,9 +61,19 @@ docker run -i --rm -v "$HOME/.codex:/data" --user "$(id -u):$(id -g)" \
   ghcr.io/reonokiy/codex-api:latest siwc import < auth.json
 ```
 
+A gateway that is serving Sign in with ChatGPT reads `siwc.json` for each
+request, so it picks up either command's result at once. Restart one that
+started without `siwc.json`, or that is still waiting for its first login.
+
 Refresh tokens are single use: each refresh returns a replacement and the old
 one stops working. After importing, let only the gateway use that login, and
 remove it from where it came from. Run one gateway per `siwc.json`.
+
+### Which account
+
+`siwc.json` keeps the `email` and `name` from the ID token, and the gateway logs
+them at startup and after signing in. A login stored without them gets them at
+its next refresh, when OpenAI returns an ID token with it.
 
 ## What uses which login
 
@@ -123,4 +161,9 @@ These come from the upstream:
 ## Errors
 
 A `401` with `Sign in with ChatGPT is unavailable` means the login could not be
-refreshed; the reason is in the gateway log. Sign in again.
+refreshed; the reason is in the gateway log. If the login is refused for good,
+the log also has the address to [sign in](#in-the-gateway) again.
+
+`POST /siwc/callback` answers 409 when no sign-in is waiting and 400 when the
+address does not sign in. The model catalog is read once at startup: after a
+refused login it is the list bundled with Codex until a restart.

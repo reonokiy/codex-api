@@ -27,21 +27,25 @@ Models and health checks do not occupy generation slots. Images, standalone sear
 
 ## Startup login
 
-When no credentials and no `auth.json` exist in `CODEX_HOME`, the executable
-starts the pinned Codex library's device code flow. The login URL and one-time
-code appear in container logs; no browser, shell or inbound callback is needed
-in the container. A [Sign in with ChatGPT](siwc.md) login is enough to start,
-so a gateway with `siwc.json` does not prompt. Enable device code login in your ChatGPT security settings
+A gateway needs one login: Codex (`auth.json`) or
+[Sign in with ChatGPT](siwc.md) (`siwc.json`). With either in `CODEX_HOME` it
+starts and asks for nothing. With neither, it offers both in its logs at once,
+and the first one completed starts it.
+
+For Codex it uses the pinned Codex library's device code flow. The login URL and
+one-time code appear in container logs; no browser, shell or inbound callback is
+needed in the container. Enable device code login in your ChatGPT security settings
 or workspace permissions first; see [OpenAI's authentication guide](https://developers.openai.com/codex/auth).
 
-Login has a 10-minute deadline, including the code request and token exchange.
-On timeout or failure the process exits nonzero. Kubernetes Deployment pods
-restart it automatically; Docker needs `--restart unless-stopped` or a similar
-restart policy. A standalone process exits without restarting itself.
+A device code lasts 10 minutes; the gateway then prints a new one. If the Codex
+flow fails, for example because device code login is not enabled, the gateway
+logs why and asks for a new code a minute later; Sign in with ChatGPT stays
+available meanwhile.
 
-The gateway only listens after login succeeds. In Kubernetes, allow more than
-10 minutes with a startup probe (for example, `/healthz` every 10 seconds with
-`failureThreshold: 66`) so liveness checks do not interrupt login. Read the
+While it waits, the gateway serves only the
+[Sign in with ChatGPT callback](siwc.md#in-the-gateway) and answers 503 to
+everything else, `/healthz` included. In Kubernetes, give a startup probe enough
+time for someone to sign in, so liveness checks do not interrupt. Read the
 instructions with `kubectl logs -f deployment/codex-api -n codex-api`.
 
 Mount a writable PVC at `/data` and allow UID/GID `65532:65532` to write there.

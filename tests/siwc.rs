@@ -7,9 +7,10 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri},
     response::Response,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use codex_api_gateway::{
     backend::Backend,
-    server::{Gateway, router},
+    server::{Gateway, router, sign_in_router},
     siwc::{Credential, Siwc},
 };
 use codex_http_client::{HttpClientFactory, OutboundProxyPolicy};
@@ -830,9 +831,182 @@ async fn a_spent_siwc_allowance_answers_429() {
     upstream.abort();
 }
 
+/// A missing login and one refused for good are both replaced by pasting the
+/// address the browser ended on, while the gateway runs.
+#[tokio::test]
+async fn signs_in_from_a_pasted_callback_address() {
+    let id_token = format!(
+        "e30.{}.c2ln",
+        URL_SAFE_NO_PAD.encode(json!({"email":"a@example.com","name":"A"}).to_string())
+    );
+    let upstream = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+        let id_token = id_token.clone();
+        async move {
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            let json = |status, body: Value| respond(status, "application/json", body.to_string());
+            match uri.path() {
+                "/api/accounts/oauth/token" if body.contains("grant_type=refresh_token") => json(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error":{"code":"refresh_token_reused"}}),
+                ),
+                "/api/accounts/oauth/token" if body.contains("code=good") => json(
+                    StatusCode::OK,
+                    json!({"access_token":"new","refresh_token":"refresh-2","id_token":id_token,
+                        "scope":"openid chatgpt.tokens.use.direct"}),
+                ),
+                "/api/accounts/oauth/token" => {
+                    json(StatusCode::BAD_REQUEST, json!({"error":"invalid_grant"}))
+                }
+                _ if headers["authorization"] == "Bearer new" => respond(
+                    StatusCode::OK,
+                    "text/event-stream",
+                    format!(
+                        "data: {}\n\n",
+                        json!({"type":"response.completed","response":{"id":"r",
+                            "object":"response","status":"completed","output":[]}})
+                    ),
+                ),
+                _ => json(StatusCode::UNAUTHORIZED, json!({})),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let factory = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
+    let callback = |sign_in: &str, code: &str| {
+        let sign_in = url::Url::parse(sign_in).unwrap();
+        let query: std::collections::HashMap<_, _> = sign_in.query_pairs().into_owned().collect();
+        format!(
+            "http://127.0.0.1:1455/auth/callback?code={code}&state={}",
+            query["state"]
+        )
+    };
+    let client = reqwest::Client::new();
+
+    // Nobody has signed in: the gateway serves only the sign-in until one has.
+    let home = tempfile::tempdir().unwrap();
+    let siwc = Siwc::new(home.path());
+    assert!(siwc.access_token(&factory, &url, None).await.is_err());
+    let sign_in = siwc.pending_sign_in().unwrap();
+    assert!(
+        sign_in.contains("client_id=dynamic_agent_client"),
+        "{sign_in}"
+    );
+    let app = sign_in_router(siwc.clone(), Some("key".into()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let waiting = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let health = client.get(format!("{waiting}/healthz")).send().await;
+    assert_eq!(health.unwrap().status(), 503);
+    let paste = |key: &str, address: String| {
+        client
+            .post(format!("{waiting}/siwc/callback"))
+            .bearer_auth(key)
+            .body(address)
+            .send()
+    };
+    let address = format!("{}&client_id=oaiapp_1", callback(&sign_in, "good"));
+    assert_eq!(paste("wrong", address.clone()).await.unwrap().status(), 401);
+    // An address that does not do leaves the same sign-in waiting.
+    for bad in [
+        address.replace("state=", "state=x"),
+        address.replace("code=good", "code=spent"),
+    ] {
+        assert_eq!(paste("key", bad).await.unwrap().status(), 400);
+    }
+    assert_eq!(siwc.pending_sign_in().as_ref(), Some(&sign_in));
+    let signed_in: Value = paste("key", address.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(signed_in["account"], "A <a@example.com>");
+    siwc.signed_in().await;
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(home.path().join("siwc.json")).unwrap()).unwrap();
+    assert_eq!(saved["client_id"], "oaiapp_1");
+    assert_eq!(saved["email"], "a@example.com");
+    assert_eq!(
+        siwc.access_token(&factory, &url, None).await.unwrap(),
+        "new"
+    );
+    assert_eq!(paste("key", address).await.unwrap().status(), 409);
+    server.abort();
+
+    // A refused login is replaced without restarting the gateway.
+    let home = tempfile::tempdir().unwrap();
+    let siwc = Siwc::new(home.path());
+    siwc.save(
+        &Credential::import(
+            r#"{"client_id":"oaiapp_1","access_token":"old","refresh_token":"refresh-1"}"#,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let auth =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let (gateway_url, gateway) = serve(Backend {
+        provider: create_model_provider(
+            ModelProviderInfo::create_openai_provider(Some(url.clone())),
+            Some(auth.clone()),
+        ),
+        auth,
+        factory: factory.clone(),
+        api_transport: Default::default(),
+        chatgpt_base_url: url.clone(),
+        platform_base_url: url.clone(),
+        auth_base_url: url.clone(),
+        subscription_only: true,
+        compression: false,
+        agent_identity_policy: codex_login::AgentIdentityAuthPolicy::JwtOnly,
+        siwc: Some(siwc.clone()),
+    })
+    .await;
+    let send = || {
+        client
+            .post(format!("{gateway_url}/codex/responses"))
+            .json(&json!({"model":"gpt-5.1","stream":true,"input":[]}))
+            .send()
+    };
+    assert_eq!(send().await.unwrap().status(), 401);
+    let sign_in = siwc.pending_sign_in().unwrap();
+    // It signs in again with the client it already has.
+    assert!(sign_in.contains("client_id=oaiapp_1"), "{sign_in}");
+    // A login stored by `siwc import` ends that wait, and when it is refused too
+    // the address is for its client.
+    let import = async |access: &str| {
+        let json = json!({"client_id":"oaiapp_2","access_token":access,"refresh_token":access});
+        siwc.save(&Credential::import(&json.to_string()).unwrap())
+            .await
+            .unwrap();
+    };
+    import("new").await;
+    assert_eq!(send().await.unwrap().status(), 200);
+    assert_eq!(siwc.pending_sign_in(), None);
+    import("dead").await;
+    assert_eq!(send().await.unwrap().status(), 401);
+    let sign_in = siwc.pending_sign_in().unwrap();
+    assert!(sign_in.contains("client_id=oaiapp_2"), "{sign_in}");
+    client
+        .post(format!("{gateway_url}/siwc/callback"))
+        .body(callback(&sign_in, "good"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let served = send().await.unwrap().error_for_status().unwrap();
+    assert!(served.text().await.unwrap().contains("response.completed"));
+    gateway.abort();
+    upstream.abort();
+}
+
 async fn serve(backend: Backend) -> (String, tokio::task::JoinHandle<()>) {
     let app = router(Gateway {
-        allow_restricted_api: true,
+        allow_restricted_api: false,
         max_request_bytes: 1024 * 1024,
         telemetry: None,
         backend,

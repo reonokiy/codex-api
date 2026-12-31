@@ -93,11 +93,135 @@ async fn device_login_polls_saves_credentials_and_reuses_them_on_restart() {
         );
     }
     drop(issuer);
-    let backend = load_backend_with_device_login(home.path().to_path_buf())
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let backend = load_backend_with_device_login(home.path().to_path_buf(), listen, None)
         .await
         .unwrap();
     assert!(backend.auth.auth_cached().unwrap().is_chatgpt_auth());
     assert_eq!(std::fs::read(path).unwrap(), saved);
+}
+
+/// What a fake issuer does with a Codex device code.
+#[derive(Clone, Copy, PartialEq)]
+enum Device {
+    Approved,
+    Waiting,
+    Unavailable,
+}
+
+/// Codex's device flow and Sign in with ChatGPT's token endpoint in one.
+async fn either_issuer(device: Device) -> Issuer {
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        json!({"https://api.openai.com/auth":{"chatgpt_account_id":"test-account","chatgpt_plan_type":"plus"}}).to_string(),
+    );
+    let id_token = format!("e30.{claims}.signature");
+    let mut router = Router::new()
+        .route(
+            "/api/accounts/deviceauth/token",
+            post(move || async move {
+                match device {
+                    Device::Approved => Ok(Json(json!({"authorization_code":"code",
+                        "code_challenge":"challenge", "code_verifier":"verifier"}))),
+                    _ => Err(StatusCode::FORBIDDEN),
+                }
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(move || async move {
+                Json(json!({"id_token":id_token, "access_token":"a", "refresh_token":"r"}))
+            }),
+        )
+        .route(
+            "/api/accounts/oauth/token",
+            post(|| async {
+                Json(json!({"access_token":"a", "refresh_token":"r",
+                    "scope":"chatgpt.tokens.use.direct"}))
+            }),
+        );
+    if device != Device::Unavailable {
+        router = router.route("/api/accounts/deviceauth/usercode", post(user_code));
+    }
+    Issuer::start(router).await
+}
+
+#[tokio::test]
+async fn either_login_is_enough_to_start() {
+    // With neither, both are asked for and the first one done goes on.
+    let mut homes = Vec::new();
+    for device in [Device::Waiting, Device::Unavailable, Device::Approved] {
+        let home = tempfile::tempdir().unwrap();
+        let issuer = either_issuer(device).await;
+        let mut opts = device_login_options(&config(home.path())).unwrap();
+        opts.issuer = issuer.url.clone();
+        let chatgpt = Siwc::new(home.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = format!("http://{}", listener.local_addr().unwrap());
+        let factory = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
+        let login = first_login(
+            opts,
+            chatgpt.clone(),
+            &factory,
+            &issuer.url,
+            listener,
+            Some("key".into()),
+        );
+        let paste = async {
+            if device == Device::Approved {
+                return;
+            }
+            let sign_in = url::Url::parse(&chatgpt.pending_sign_in().unwrap()).unwrap();
+            let (_, state) = sign_in.query_pairs().find(|(k, _)| k == "state").unwrap();
+            reqwest::Client::new()
+                .post(format!("{gateway}/siwc/callback"))
+                .bearer_auth("key")
+                .body(format!(
+                    "http://127.0.0.1:1455/auth/callback?code=c&client_id=oaiapp_1&state={state}"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        };
+        let (signed_in, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(login, paste)
+        })
+        .await
+        .unwrap();
+        let codex = device == Device::Approved;
+        assert_eq!(signed_in.unwrap().is_some(), !codex);
+        assert_eq!(home.path().join("siwc.json").exists(), !codex);
+        assert_eq!(home.path().join("auth.json").exists(), codex);
+        assert!(chatgpt.pending_sign_in().is_none());
+        homes.push(home);
+    }
+
+    // With either login, or both, nothing is asked for.
+    let both = tempfile::tempdir().unwrap();
+    let (only_chatgpt, only_codex) = (homes[0].path(), homes[2].path());
+    std::fs::copy(
+        only_chatgpt.join("siwc.json"),
+        both.path().join("siwc.json"),
+    )
+    .unwrap();
+    std::fs::copy(only_codex.join("auth.json"), both.path().join("auth.json")).unwrap();
+    for (home, codex, chatgpt) in [
+        (only_chatgpt, false, true),
+        (only_codex, true, false),
+        (both.path(), true, true),
+    ] {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let backend = tokio::time::timeout(
+            Duration::from_secs(5),
+            load_backend_with_device_login(home.to_path_buf(), listen, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(backend.auth.auth_cached().is_some(), codex);
+        assert_eq!(backend.siwc.is_some(), chatgpt);
+    }
 }
 
 #[tokio::test]

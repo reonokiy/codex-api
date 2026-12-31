@@ -61,7 +61,9 @@ async fn siwc(home: PathBuf, action: SiwcAction) -> anyhow::Result<()> {
     match action {
         SiwcAction::Login => {
             let factory = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
-            siwc.login(&factory, "https://auth.openai.com").await?;
+            if let Some(account) = siwc.login(&factory, "https://auth.openai.com").await? {
+                eprintln!("Signed in as {account}.");
+            }
         }
         SiwcAction::Import { file } => {
             let json = match file.filter(|path| path.as_os_str() != "-") {
@@ -69,10 +71,14 @@ async fn siwc(home: PathBuf, action: SiwcAction) -> anyhow::Result<()> {
                     .with_context(|| format!("reading {}", path.display()))?,
                 None => std::io::read_to_string(std::io::stdin()).context("reading stdin")?,
             };
-            siwc.save(&Credential::import(&json)?).await?;
+            let credential = Credential::import(&json)?;
+            siwc.save(&credential).await?;
+            if let Some(account) = credential.account() {
+                eprintln!("Imported the login of {account}.");
+            }
         }
     }
-    eprintln!("Saved. Restart the gateway to use this login.");
+    eprintln!("Saved. Restart a gateway that had no siwc.json.");
     Ok(())
 }
 
@@ -114,11 +120,22 @@ async fn main() -> anyhow::Result<()> {
     if !args.listen.ip().is_loopback() && key.is_none() {
         bail!("Set CODEX_GATEWAY_API_KEY before listening outside loopback");
     }
-    let backend = load_backend_with_device_login(home(args.codex_home)?).await?;
     let timeout = Duration::from_secs(args.timeout_seconds);
-    let models = backend
-        .model_catalog(timeout.min(Duration::from_secs(30)))
-        .await?;
+    // One listener for signals from here on: tokio replaces the default action
+    // for good, and loading may wait for someone to sign in.
+    let mut stop = Box::pin(stop_signal());
+    let load = async {
+        let home = home(args.codex_home)?;
+        let backend = load_backend_with_device_login(home, args.listen, key.clone()).await?;
+        let models = backend
+            .model_catalog(timeout.min(Duration::from_secs(30)))
+            .await?;
+        anyhow::Ok((backend, models))
+    };
+    let (backend, models) = tokio::select! {
+        loaded = load => loaded?,
+        () = &mut stop => return Ok(()),
+    };
     let transfers = std::env::var("CODEX_GATEWAY_PUBLIC_URL")
         .ok()
         .map(|url| {
@@ -148,22 +165,25 @@ async fn main() -> anyhow::Result<()> {
         }
     });
     axum::serve(listener, router(gateway))
-        .with_graceful_shutdown(async {
-            #[cfg(unix)]
-            {
-                let mut terminate =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("install SIGTERM handler");
-                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
-            }
-            #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(stop)
         .await?;
     if let Some(telemetry) = telemetry {
         tokio::task::spawn_blocking(move || telemetry.shutdown()).await?;
     }
     Ok(())
+}
+
+/// SIGINT or SIGTERM.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]

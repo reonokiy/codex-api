@@ -1,4 +1,6 @@
-use crate::{CODEX_REV, backend::Backend, error::GatewayError, request::CreateResponse};
+use crate::{
+    CODEX_REV, backend::Backend, error::GatewayError, request::CreateResponse, siwc::Siwc,
+};
 use axum::{
     Json, Router,
     body::Body,
@@ -75,6 +77,7 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/live/sessions", post(crate::realtime::calls).get(crate::realtime::upgrade))
         .route("/v1/live/sessions/{session_id}/attach", get(crate::realtime::upgrade))
         .route("/transfers/{handle}", axum::routing::any(transfer))
+        .route(SIGN_IN_PATH, post(siwc_callback))
         .fallback(crate::native::handle)
         .layer(DefaultBodyLimit::max(max_request_bytes))
         .layer(middleware::from_fn_with_state(gateway.clone(), restricted_api_policy))
@@ -118,6 +121,7 @@ fn is_allowed_restricted_api(method: &http::Method, path: &str) -> bool {
         | "/v1/alpha/search"
         | "/codex/alpha/search"
         | "/backend-api/codex/alpha/search"
+        | SIGN_IN_PATH
         | "/v1/audio/transcriptions"
         | "/transcribe"
         | "/backend-api/transcribe" => method == Method::POST,
@@ -158,7 +162,11 @@ async fn transfer(
         .await
 }
 pub(crate) fn authorize(gateway: &Gateway, headers: &HeaderMap) -> Result<(), GatewayError> {
-    if let Some(key) = &gateway.key {
+    check_key(gateway.key.as_deref(), headers)
+}
+
+fn check_key(key: Option<&str>, headers: &HeaderMap) -> Result<(), GatewayError> {
+    if let Some(key) = key {
         let expected = format!("Bearer {key}");
         let actual = headers
             .get("x-codex-gateway-authorization")
@@ -183,6 +191,53 @@ pub(crate) fn authorize(gateway: &Gateway, headers: &HeaderMap) -> Result<(), Ga
     }
     Ok(())
 }
+/// Takes the address a Sign in with ChatGPT browser ended on, as the body.
+const SIGN_IN_PATH: &str = "/siwc/callback";
+
+async fn siwc_callback(
+    State(gateway): State<Arc<Gateway>>,
+    headers: HeaderMap,
+    address: String,
+) -> Result<Response, GatewayError> {
+    authorize(&gateway, &headers)?;
+    finish_sign_in(gateway.backend.siwc.as_ref(), address).await
+}
+
+async fn finish_sign_in(siwc: Option<&Siwc>, address: String) -> Result<Response, GatewayError> {
+    let result = match siwc {
+        Some(siwc) => siwc.paste(address).await,
+        None => None,
+    };
+    match result {
+        Some(Ok(account)) => {
+            Ok(Json(json!({"status":"signed_in", "account":account})).into_response())
+        }
+        Some(Err(error)) => Err(GatewayError::invalid(error)),
+        None => Err(GatewayError {
+            status: StatusCode::CONFLICT,
+            ..GatewayError::invalid("no Sign in with ChatGPT sign-in is waiting")
+        }),
+    }
+}
+
+/// What a gateway serves while it cannot start without a sign-in.
+pub fn sign_in_router(siwc: Siwc, key: Option<String>) -> Router {
+    Router::new()
+        .route(
+            SIGN_IN_PATH,
+            post(async move |headers: HeaderMap, address: String| {
+                check_key(key.as_deref(), &headers)?;
+                finish_sign_in(Some(&siwc), address).await
+            }),
+        )
+        .fallback(async || GatewayError {
+            upstream_response: None,
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "authentication_error",
+            message: "waiting for a login; see the gateway log".into(),
+        })
+}
+
 async fn models(
     State(gateway): State<Arc<Gateway>>,
     headers: HeaderMap,

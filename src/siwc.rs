@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::Mutex,
+    sync::{Mutex, mpsc, oneshot, watch},
 };
 
 const FILE: &str = "siwc.json";
@@ -41,6 +41,11 @@ pub struct Credential {
     /// Single use: every refresh returns a replacement.
     #[serde(alias = "refresh")]
     pub refresh_token: String,
+    /// Who is signed in, from the ID token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl Credential {
@@ -52,7 +57,8 @@ impl Credential {
         if let Some(pi) = value.get_mut("openai") {
             value = pi.take();
         }
-        let credential: Self = serde_json::from_value(value)
+        let id_token = value["id_token"].as_str().map(str::to_owned);
+        let mut credential: Self = serde_json::from_value(value)
             .ok()
             .context("expected client_id, access_token and refresh_token")?;
         ensure!(
@@ -65,7 +71,29 @@ impl Credential {
                 .is_none_or(|scope| scope.split(' ').any(|v| v == DIRECT_USE_SCOPE)),
             "the access token lacks {DIRECT_USE_SCOPE}; this is not a Sign in with ChatGPT login"
         );
+        credential.identify(id_token.as_deref());
         Ok(credential)
+    }
+
+    /// Take the email and name from an ID token. It comes straight from the
+    /// token endpoint and is only shown, so its signature is not checked.
+    fn identify(&mut self, id_token: Option<&str>) {
+        let Some(claims) = id_token.and_then(claims) else {
+            return;
+        };
+        for (field, claim) in [(&mut self.email, "email"), (&mut self.name, "name")] {
+            if let Some(value) = claims[claim].as_str() {
+                *field = Some(value.to_owned());
+            }
+        }
+    }
+
+    /// `Name <email>`, or whichever of the two is known.
+    pub fn account(&self) -> Option<String> {
+        match (&self.name, &self.email) {
+            (Some(name), Some(email)) => Some(format!("{name} <{email}>")),
+            (name, email) => name.clone().or_else(|| email.clone()),
+        }
     }
 
     fn needs_refresh(&self) -> bool {
@@ -83,10 +111,75 @@ fn claims(token: &str) -> Option<Value> {
     serde_json::from_slice(&payload).ok()
 }
 
+/// A callback address pasted into a sign-in, and where to say what came of it.
+struct Pasted {
+    address: String,
+    reply: Option<oneshot::Sender<Result<Option<String>, String>>>,
+}
+
+/// A sign-in waiting for the address its browser ended on.
+struct Pending {
+    url: String,
+    /// The refresh token this sign-in is to replace; none when there was no login.
+    refused: Option<String>,
+    addresses: mpsc::Sender<Pasted>,
+}
+
+/// One authorization request, and what its callback is checked against.
+struct Attempt {
+    url: String,
+    state: String,
+    verifier: String,
+    /// The client issued at an earlier sign-in.
+    client_id: Option<String>,
+    host_id: String,
+}
+
+impl Attempt {
+    /// Signing in again reuses the issued client and this host's identifier.
+    fn new(auth_base_url: &str, previous: Option<&Credential>) -> anyhow::Result<Self> {
+        let client_id = previous.map(|v| v.client_id.clone());
+        let host_id = previous
+            .and_then(|v| v.ext_agent_host_id.clone())
+            .unwrap_or_else(|| format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+        let (verifier, state, nonce) = (random(), random(), random());
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let mut url = url::Url::parse(&format!("{auth_base_url}/api/accounts/authorize"))?;
+        {
+            let mut query = url.query_pairs_mut();
+            match &client_id {
+                Some(id) => query.append_pair("client_id", id),
+                None => query
+                    .append_pair("client_id", "dynamic_agent_client")
+                    .append_pair("agent_name_hint", AGENT_NAME),
+            };
+            query
+                .append_pair("ext_agent_host_id", &host_id)
+                .append_pair("response_type", "code")
+                .append_pair("redirect_uri", REDIRECT_URI)
+                .append_pair("resource", RESOURCE)
+                .append_pair("scope", SCOPE)
+                .append_pair("state", &state)
+                .append_pair("nonce", &nonce)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256");
+        }
+        Ok(Self {
+            url: url.into(),
+            state,
+            verifier,
+            client_id,
+            host_id,
+        })
+    }
+}
+
 /// The login stored in `CODEX_HOME/siwc.json`.
+#[derive(Clone)]
 pub struct Siwc {
     path: PathBuf,
     refreshing: Arc<Mutex<()>>,
+    pending: Arc<watch::Sender<Option<Pending>>>,
 }
 
 impl Siwc {
@@ -94,6 +187,7 @@ impl Siwc {
         Self {
             path: codex_home.join(FILE),
             refreshing: Default::default(),
+            pending: Arc::new(watch::Sender::new(None)),
         }
     }
 
@@ -103,7 +197,8 @@ impl Siwc {
         match tokio::fs::try_exists(&siwc.path).await {
             Ok(false) => Ok(None),
             Ok(true) => {
-                siwc.read().await?;
+                let account = siwc.read().await?.account();
+                tracing::info!(account, "Found a Sign in with ChatGPT login");
                 Ok(Some(siwc))
             }
             Err(error) => Err(error).context("checking siwc.json"),
@@ -137,7 +232,8 @@ impl Siwc {
     }
 
     /// Current access token. `rejected` forces a refresh unless another request
-    /// has already replaced that token.
+    /// has already replaced that token. With no login, or one refused for good,
+    /// this also starts a sign-in for [`Self::paste`] to finish.
     pub async fn access_token(
         &self,
         factory: &HttpClientFactory,
@@ -145,19 +241,35 @@ impl Siwc {
         rejected: Option<&str>,
     ) -> anyhow::Result<String> {
         let guard = self.refreshing.clone().lock_owned().await;
-        let mut credential = self.read().await?;
+        let mut credential = match self.read().await {
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                self.start_sign_in(factory, auth_base_url, None)?;
+                return Err(error.context("nobody has signed in"));
+            }
+            credential => credential?,
+        };
+        // Another login stored since, by `siwc login` or `import`, ends the wait.
+        self.pending.send_if_modified(|pending| {
+            pending
+                .take_if(|v| v.refused.as_ref() != Some(&credential.refresh_token))
+                .is_some()
+        });
         if !credential.needs_refresh() && rejected != Some(&credential.access_token) {
             return Ok(credential.access_token);
         }
-        let (factory, url) = (factory.clone(), token_url(auth_base_url));
-        let store = Self::new(self.path.parent().context("siwc.json has no directory")?);
+        let (factory, base) = (factory.clone(), auth_base_url.to_owned());
+        let store = self.clone();
         // The server spends the old refresh token, so a disconnecting client must
         // not cancel us before the replacement is saved.
         tokio::spawn(async move {
             let _guard = guard;
             let tokens = request_tokens(
                 &factory,
-                &url,
+                &token_url(&base),
                 &[
                     ("grant_type", "refresh_token"),
                     ("client_id", &credential.client_id),
@@ -165,7 +277,17 @@ impl Siwc {
                     ("resource", RESOURCE),
                 ],
             )
-            .await?;
+            .await
+            .inspect_err(|error| {
+                if error
+                    .downcast_ref::<TokenError>()
+                    .is_some_and(|error| refused_for_good(&error.body))
+                    && let Err(error) = store.start_sign_in(&factory, &base, Some(&credential))
+                {
+                    tracing::error!(%error, "Cannot start a Sign in with ChatGPT sign-in");
+                }
+            })?;
+            credential.identify(tokens.id_token.as_deref());
             credential.access_token = tokens.access_token;
             if let Some(refresh_token) = tokens.refresh_token {
                 credential.refresh_token = refresh_token;
@@ -177,71 +299,179 @@ impl Siwc {
         .await?
     }
 
-    /// Authorization code flow with PKCE. The browser is sent to 127.0.0.1, so a
-    /// remote gateway reads the address it ended on from stdin.
+    /// The address to open, while a sign-in is waiting for its callback.
+    pub fn pending_sign_in(&self) -> Option<String> {
+        self.pending.borrow().as_ref().map(|v| v.url.clone())
+    }
+
+    /// Give up the waiting sign-in.
+    pub(crate) fn cancel_sign_in(&self) {
+        self.pending.send_replace(None);
+    }
+
+    /// Returns once no sign-in is waiting.
+    pub async fn signed_in(&self) {
+        // The sender lives as long as `self`.
+        let _ = self.pending.subscribe().wait_for(Option::is_none).await;
+    }
+
+    /// Hand a callback address to the waiting sign-in: `None` when none waits,
+    /// else who signed in or why the address did not do.
+    pub async fn paste(&self, address: String) -> Option<Result<Option<String>, String>> {
+        let addresses = self.pending.borrow().as_ref()?.addresses.clone();
+        let (reply, result) = oneshot::channel();
+        addresses
+            .send(Pasted {
+                address,
+                reply: Some(reply),
+            })
+            .await
+            .ok()?;
+        result.await.ok()
+    }
+
+    /// Sign in while the gateway runs: print the address to open, then wait for
+    /// the callback. Does nothing while an earlier sign-in still waits.
+    pub(crate) fn start_sign_in(
+        &self,
+        factory: &HttpClientFactory,
+        auth_base_url: &str,
+        previous: Option<&Credential>,
+    ) -> anyhow::Result<()> {
+        let attempt = Attempt::new(auth_base_url, previous)?;
+        let (addresses, pasted) = mpsc::channel(1);
+        let started = self.pending.send_if_modified(|pending| {
+            if pending.is_some() {
+                return false;
+            }
+            *pending = Some(Pending {
+                url: attempt.url.clone(),
+                refused: previous.map(|v| v.refresh_token.clone()),
+                addresses: addresses.clone(),
+            });
+            true
+        });
+        if !started {
+            return Ok(());
+        }
+        // Printed directly so it shows even with RUST_LOG=off.
+        eprintln!(
+            "Open this address to sign in with ChatGPT:\n\n{}\n\n\
+             The browser ends on a 127.0.0.1:1455 address. If it cannot load that page, send \
+             its full address to this gateway:\n\n\
+             curl -H \"Authorization: Bearer $CODEX_GATEWAY_API_KEY\" \\\n  \
+             --data-raw 'PASTE_THE_ADDRESS' http://GATEWAY_HOST:PORT/siwc/callback",
+            attempt.url
+        );
+        let (siwc, factory, base) = (self.clone(), factory.clone(), auth_base_url.to_owned());
+        tokio::spawn(async move {
+            let mut pending = siwc.pending.subscribe();
+            let ours = |v: &Option<Pending>| v.as_ref().is_some_and(|v| v.url == attempt.url);
+            tokio::select! {
+                result = siwc.finish_sign_in(&factory, &base, &attempt, addresses, pasted) => {
+                    if let Err(error) = result {
+                        tracing::error!(error = %format!("{error:#}"), "Sign in with ChatGPT failed");
+                    }
+                    siwc.pending.send_if_modified(|v| ours(v) && v.take().is_some());
+                }
+                // Cancelled.
+                _ = pending.wait_for(|v| !ours(v)) => {}
+            }
+        });
+        Ok(())
+    }
+
+    /// `siwc login`: authorization code flow with PKCE. The browser is sent to
+    /// 127.0.0.1, so a remote machine reads the address it ended on from stdin.
+    /// Returns who signed in, if known.
     pub async fn login(
         &self,
         factory: &HttpClientFactory,
         auth_base_url: &str,
-    ) -> anyhow::Result<()> {
-        // Signing in again reuses the issued client and this host's identifier.
+    ) -> anyhow::Result<Option<String>> {
         let previous = self.read().await.ok();
-        let client_id = previous.as_ref().map(|v| v.client_id.clone());
-        let host_id = previous
-            .and_then(|v| v.ext_agent_host_id)
-            .unwrap_or_else(|| format!("urn:uuid:{}", uuid::Uuid::new_v4()));
-        let (verifier, state, nonce) = (random(), random(), random());
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let mut url = url::Url::parse(&format!("{auth_base_url}/api/accounts/authorize"))?;
-        {
-            let mut query = url.query_pairs_mut();
-            match &client_id {
-                Some(id) => query.append_pair("client_id", id),
-                None => query
-                    .append_pair("client_id", "dynamic_agent_client")
-                    .append_pair("agent_name_hint", AGENT_NAME),
-            };
-            query
-                .append_pair("ext_agent_host_id", &host_id)
-                .append_pair("response_type", "code")
-                .append_pair("redirect_uri", REDIRECT_URI)
-                .append_pair("resource", RESOURCE)
-                .append_pair("scope", SCOPE)
-                .append_pair("state", &state)
-                .append_pair("nonce", &nonce)
-                .append_pair("code_challenge", &challenge)
-                .append_pair("code_challenge_method", "S256");
-        }
-        let (sender, mut callbacks) = tokio::sync::mpsc::channel::<String>(1);
-        match tokio::net::TcpListener::bind(CALLBACK_ADDRESS).await {
-            Ok(listener) => {
-                tokio::spawn(receive_callbacks(listener, sender.clone()));
-            }
-            Err(error) => eprintln!("Cannot listen on {CALLBACK_ADDRESS}: {error}"),
-        }
+        let attempt = Attempt::new(auth_base_url, previous.as_ref())?;
+        let (addresses, pasted) = mpsc::channel(1);
         eprintln!(
-            "Open this address to sign in with ChatGPT:\n\n{url}\n\n\
+            "Open this address to sign in with ChatGPT:\n\n{}\n\n\
              If the browser runs on another machine it cannot load the final page.\n\
-             Paste that page's full address here and press Enter."
+             Paste that page's full address here and press Enter.",
+            attempt.url
         );
+        let sender = addresses.clone();
         // A plain thread: a pending blocking read must not keep the runtime alive.
         std::thread::spawn(move || {
             for line in std::io::stdin().lines().map_while(Result::ok) {
-                if !line.trim().is_empty() && sender.blocking_send(line).is_err() {
+                let pasted = Pasted {
+                    address: line,
+                    reply: None,
+                };
+                if !pasted.address.trim().is_empty() && sender.blocking_send(pasted).is_err() {
                     break;
                 }
             }
         });
-        let (code, client_id) = loop {
-            let callback = callbacks
-                .recv()
-                .await
-                .context("sign-in ended without a callback address")?;
-            match parse_callback(callback.trim(), &state, client_id.as_deref()) {
-                Ok(result) => break result,
-                Err(error) => eprintln!("{error}"),
+        self.finish_sign_in(factory, auth_base_url, &attempt, addresses, pasted)
+            .await
+    }
+
+    /// Take callback addresses, from `pasted` or from the redirect itself, until
+    /// one signs in.
+    async fn finish_sign_in(
+        &self,
+        factory: &HttpClientFactory,
+        auth_base_url: &str,
+        attempt: &Attempt,
+        addresses: mpsc::Sender<Pasted>,
+        mut pasted: mpsc::Receiver<Pasted>,
+    ) -> anyhow::Result<Option<String>> {
+        // Dropped with this future, which frees the port.
+        let redirects = async {
+            match tokio::net::TcpListener::bind(CALLBACK_ADDRESS).await {
+                Ok(listener) => receive_callbacks(listener, addresses).await,
+                Err(error) => eprintln!("Cannot listen on {CALLBACK_ADDRESS}: {error}"),
+            }
+            std::future::pending().await
+        };
+        let redeemed = async {
+            loop {
+                let Pasted { address, reply } = pasted
+                    .recv()
+                    .await
+                    .context("sign-in ended without a callback address")?;
+                let result = self
+                    .redeem(factory, auth_base_url, attempt, address.trim())
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+                match &result {
+                    Ok(account) => tracing::info!(account, "Signed in with ChatGPT"),
+                    Err(error) => eprintln!("{error}"),
+                }
+                let account = result.as_ref().ok().cloned();
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
+                if let Some(account) = account {
+                    return Ok(account);
+                }
             }
         };
+        tokio::select! {
+            result = redeemed => result,
+            result = redirects => result,
+        }
+    }
+
+    /// Exchange the code in a callback address for a login and store it.
+    async fn redeem(
+        &self,
+        factory: &HttpClientFactory,
+        auth_base_url: &str,
+        attempt: &Attempt,
+        address: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let (code, client_id) =
+            parse_callback(address, &attempt.state, attempt.client_id.as_deref())?;
         let tokens = request_tokens(
             factory,
             &token_url(auth_base_url),
@@ -249,7 +479,7 @@ impl Siwc {
                 ("grant_type", "authorization_code"),
                 ("client_id", &client_id),
                 ("code", &code),
-                ("code_verifier", &verifier),
+                ("code_verifier", &attempt.verifier),
                 ("redirect_uri", REDIRECT_URI),
                 ("resource", RESOURCE),
             ],
@@ -259,15 +489,20 @@ impl Siwc {
             tokens.scope.split(' ').any(|v| v == DIRECT_USE_SCOPE),
             "ChatGPT plan usage was not granted ({DIRECT_USE_SCOPE} is missing)"
         );
-        self.save(&Credential {
+        let mut credential = Credential {
             client_id,
-            ext_agent_host_id: Some(host_id),
+            ext_agent_host_id: Some(attempt.host_id.clone()),
             access_token: tokens.access_token,
             refresh_token: tokens
                 .refresh_token
                 .context("the token response has no refresh_token")?,
-        })
-        .await
+            email: None,
+            name: None,
+        };
+        credential.identify(tokens.id_token.as_deref());
+        let _guard = self.refreshing.clone().lock_owned().await;
+        self.save(&credential).await?;
+        Ok(credential.account())
     }
 }
 
@@ -303,8 +538,45 @@ fn token_url(auth_base_url: &str) -> String {
 struct Tokens {
     access_token: String,
     refresh_token: Option<String>,
+    id_token: Option<String>,
     #[serde(default)]
     scope: String,
+}
+
+/// The token endpoint's refusal.
+#[derive(Debug)]
+struct TokenError {
+    status: http::StatusCode,
+    body: String,
+}
+
+impl std::fmt::Display for TokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { status, body } = self;
+        write!(f, "token request failed with HTTP {status}: {body}")
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+/// The codes for an unusable refresh token, from
+/// <https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery#refresh-errors>.
+fn refused_for_good(body: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let error = &body["error"];
+    matches!(
+        error.as_str().or_else(|| error["code"].as_str()),
+        Some(
+            "invalid_grant"
+                | "invalid_refresh_token"
+                | "token_expired"
+                | "refresh_token_expired"
+                | "refresh_token_invalidated"
+                | "refresh_token_reused"
+        )
+    )
 }
 
 async fn request_tokens(
@@ -331,7 +603,7 @@ async fn request_tokens(
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
-        bail!("token request failed with HTTP {status}: {body}");
+        return Err(TokenError { status, body }.into());
     }
     serde_json::from_str(&body)
         .ok()
@@ -361,10 +633,7 @@ fn parse_callback(
     Ok((code.clone(), client_id.to_owned()))
 }
 
-async fn receive_callbacks(
-    listener: tokio::net::TcpListener,
-    sender: tokio::sync::mpsc::Sender<String>,
-) {
+async fn receive_callbacks(listener: tokio::net::TcpListener, sender: mpsc::Sender<Pasted>) {
     while let Ok((mut socket, _)) = listener.accept().await {
         let sender = sender.clone();
         // Browsers open spare connections that never send a request.
@@ -389,10 +658,13 @@ async fn receive_callbacks(
                 return;
             };
             let _ = socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nReturn to the terminal to see the result.\n")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nSee the terminal or the gateway log for the result.\n")
                 .await;
             let _ = sender
-                .send(format!("http://{CALLBACK_ADDRESS}{target}"))
+                .send(Pasted {
+                    address: format!("http://{CALLBACK_ADDRESS}{target}"),
+                    reply: None,
+                })
                 .await;
         });
     }

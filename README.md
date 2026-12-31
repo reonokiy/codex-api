@@ -25,11 +25,11 @@ docker run -d --name codex-api --restart unless-stopped \
   ghcr.io/reonokiy/codex-api:latest
 ```
 
-If no credentials or `auth.json` exist, the gateway prints a device login link
-and code in `docker logs -f codex-api`. Complete login in your browser within
-10 minutes; credentials are saved to `/data/auth.json` and the gateway starts.
-On timeout it exits with an error and the restart policy retries. Existing
-Codex credentials are reused. See [login details](docs/common.md#startup-login).
+With no login in `/data`, `docker logs -f codex-api` shows two ways to sign in:
+a Codex device login link and code, and a
+[Sign in with ChatGPT](#sign-in-with-chatgpt) link. Complete either one and the
+gateway starts. Existing credentials are reused. See
+[login details](docs/common.md#startup-login).
 
 Or run from source with the same login and environment variable:
 
@@ -74,9 +74,11 @@ requirements vary by endpoint; see the [API reference](docs/index.md).
 
 ### Sign in with ChatGPT
 
-Run `codex-api-gateway siwc login` (or `siwc import`) to send Responses and
-models through your ChatGPT plan on `api.openai.com`, keeping the Codex login
-for usage and other account APIs. See [Sign in with ChatGPT](docs/siwc.md).
+With this login, Responses and models go through your ChatGPT plan on
+`api.openai.com`, and a Codex login is only needed for usage and other account
+APIs. Open the link the gateway prints, then send the address the browser ends on
+to `/siwc/callback`; `siwc login` and `siwc import` also work. See
+[Sign in with ChatGPT](docs/siwc.md).
 
 ### Claude Code through Magpie
 
