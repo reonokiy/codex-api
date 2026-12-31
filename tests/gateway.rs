@@ -343,6 +343,7 @@ impl Harness {
             subscription_only: subscription,
             compression: subscription,
             agent_identity_policy: codex_login::AgentIdentityAuthPolicy::JwtOnly,
+            siwc: None,
         };
         let models = codex_models_manager::bundled_models_response()
             .unwrap()
@@ -916,6 +917,19 @@ async fn native_preserves_full_body_headers_and_compressed_input() {
     assert_eq!(headers["x-codex-turn-state"], "previous-state");
     assert_eq!(headers["authorization"], "Bearer upstream-secret");
     assert!(!headers.contains_key("chatgpt-account-id"));
+}
+
+#[tokio::test]
+async fn aggregated_response_keeps_upstream_response_headers() {
+    let h = Harness::new(events(), StatusCode::OK, false, Duration::from_secs(5)).await;
+    let response = h
+        .request(json!({"input":"hello","stream":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(response.headers()["x-codex-turn-state"], "upstream-state");
 }
 
 #[tokio::test]

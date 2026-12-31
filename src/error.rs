@@ -48,6 +48,22 @@ impl GatewayError {
             message: "upstream request could not be completed".into(),
         }
     }
+    /// The `code` of [`Self::no_codex_login`].
+    pub const NO_CODEX_LOGIN: &str = "insufficient_quota";
+
+    /// A request only the Codex login can serve, on a Sign in with ChatGPT
+    /// gateway without one. The status and code make a caller that has several
+    /// accounts send it to another.
+    pub fn no_codex_login(what: &str) -> Self {
+        Self {
+            upstream_response: None,
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: Self::NO_CODEX_LOGIN,
+            message: format!(
+                "Sign in with ChatGPT does not accept {what}; add a Codex login (codex login) to send such requests on it"
+            ),
+        }
+    }
     pub fn auth() -> Self {
         Self {
             upstream_response: None,

@@ -27,7 +27,8 @@ async fn startup_refuses_api_key_credentials_instead_of_billing_platform() {
         codex_login::AuthKeyringBackendKind::Direct,
     )
     .unwrap();
-    let error = load_backend_with_device_login(home.path().to_path_buf())
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let error = load_backend_with_device_login(home.path().to_path_buf(), listen, None)
         .await
         .err()
         .unwrap();
@@ -44,7 +45,11 @@ async fn automatic_login_does_not_overwrite_invalid_auth_file() {
     std::fs::write(&path, "{invalid-json").unwrap();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        load_backend_with_device_login(home.path().to_path_buf()),
+        load_backend_with_device_login(
+            home.path().to_path_buf(),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+        ),
     )
     .await
     .unwrap();

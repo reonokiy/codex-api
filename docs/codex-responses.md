@@ -13,7 +13,7 @@ Send the native request built by Codex. `model` must be a string and `stream` mu
 
 Native JSON, tool namespaces, future fields and Responses Lite payloads are preserved. The gateway does not apply public catalog validation to `model`; the upstream validates native requests. `Content-Encoding` accepts `identity` or `zstd`.
 
-Codex session/routing metadata is forwarded, including `session-id`, `thread-id`, `originator`, `user-agent`, `openai-beta` and relevant `x-codex-*`/Responses Lite headers from the gateway's allowlist. Authorization, account identity and routing authority are rebuilt using the gateway's subscription.
+Codex session/routing metadata is forwarded, including `session-id`, `thread-id`, `originator`, `user-agent`, `openai-beta` and relevant `x-codex-*`/Responses Lite headers from the gateway's allowlist. Authorization, account identity and routing authority are rebuilt using the gateway's subscription. On a [Sign in with ChatGPT](siwc.md#what-is-sent) login most of these headers are not sent.
 
 ## Response
 

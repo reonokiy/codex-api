@@ -1,9 +1,12 @@
 //! A connection-preserving relay. The caller's Codex parser consumes original messages.
 use crate::{
+    agent_messages::{make_plain, may_be_encrypted, restore},
+    backend::{may_need_rewrite, refused_by_siwc, rewrite_for_siwc},
     error::GatewayError,
     server::{
         Gateway, authorize, forward_request_headers, forward_response_headers, timeout_error,
     },
+    siwc::Siwc,
 };
 use axum::{
     extract::{
@@ -13,8 +16,8 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use futures::{SinkExt, StreamExt};
-use std::{sync::Arc, time::Duration};
+use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message as Upstream;
 
 pub async fn upgrade(
@@ -46,12 +49,28 @@ pub async fn upgrade(
     .await
     .map_err(|_| timeout_error())??;
     let idle = gateway.timeout;
+    // A connection on Sign in with ChatGPT moves to the Codex login when a request needs it.
+    let codex_headers = forward_request_headers(&headers);
+    let codex = gateway.backend.siwc.clone().map(|siwc| {
+        let gateway = gateway.clone();
+        let switch = Box::new(move |refused| {
+            let (gateway, headers) = (gateway.clone(), codex_headers.clone());
+            async move {
+                gateway
+                    .backend
+                    .connect_refused_websocket(headers, refused)
+                    .await
+            }
+            .boxed()
+        }) as CodexSwitch<codex_websocket_client::WebSocketConnection>;
+        (siwc, switch)
+    });
     let public = uri.path().starts_with("/v1/");
     let session = headers
         .get("thread-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(|| gateway.new_session_id());
     let mut response = ws
         .max_message_size(gateway.max_request_bytes)
         .max_frame_size(gateway.max_request_bytes)
@@ -65,6 +84,7 @@ pub async fn upgrade(
                 &gateway.models,
                 &session,
                 telemetry,
+                codex,
             )
             .await;
         });
@@ -92,10 +112,16 @@ pub(crate) async fn relay<S, E>(
         models,
         session,
         crate::telemetry::RequestTelemetry::new(None, &HeaderMap::new()),
+        None,
     )
     .await;
 }
 
+/// Opens the upstream that takes over a connection on the Codex login.
+pub(crate) type CodexSwitch<S> =
+    Box<dyn FnMut(&'static str) -> BoxFuture<'static, Result<S, GatewayError>> + Send>;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_with_telemetry<S, E>(
     mut client: WebSocket,
     mut upstream: S,
@@ -104,11 +130,15 @@ pub(crate) async fn relay_with_telemetry<S, E>(
     models: &[codex_protocol::openai_models::ModelInfo],
     session: &str,
     telemetry: crate::telemetry::RequestTelemetry,
+    // Set while the upstream is on Sign in with ChatGPT.
+    mut codex: Option<(Siwc, CodexSwitch<S>)>,
 ) where
     S: futures::Stream<Item = Result<Upstream, E>> + futures::Sink<Upstream> + Unpin,
 {
     let mut usage = crate::telemetry::WebSocketUsage::new(telemetry);
     let mut accumulator = crate::output::OutputAccumulator::default();
+    let mut rewrites = Rewrites::default();
+    let has_siwc = codex.is_some();
     loop {
         let step = async {
             tokio::select! {
@@ -126,6 +156,40 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                                     }
                                 }
                             } else { v.as_str().to_owned() };
+                            // On either login, as over HTTP.
+                            let text = if has_siwc { rewrites.plain_agents(text) } else { text };
+                            if let Some((_, connect)) = codex.as_mut() && let Some(refused) = refused_by_siwc(&text) {
+                                match connect(refused).await {
+                                    Ok(connected) => {
+                                        upstream = connected;
+                                        codex = None;
+                                        // The new upstream has not seen the response this frame
+                                        // continues. Codex answers this code by sending the whole
+                                        // history.
+                                        if continues_a_response(&text) {
+                                            let event=serde_json::json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"previous_response_not_found","message":"The connection moved to the Codex login; send the full history."}});
+                                            return client.send(Message::Text(event.to_string().into())).await.is_ok();
+                                        }
+                                    }
+                                    // Codex answers this close code by repeating the turn over
+                                    // HTTP, where a caller that has several accounts can send it
+                                    // to one with a Codex login.
+                                    Err(error) if error.code == GatewayError::NO_CODEX_LOGIN => {
+                                        let close = CloseFrame { code: 1009, reason: "this turn needs a Codex login; send it over HTTP".into() };
+                                        let _ = client.send(Message::Close(Some(close))).await;
+                                        return false;
+                                    }
+                                    Err(error) => {
+                                        let event=serde_json::json!({"type":"error","status":error.status.as_u16(),"error":error.payload()["error"]});
+                                        return client.send(Message::Text(event.to_string().into())).await.is_ok();
+                                    }
+                                }
+                            }
+                            // Still on Sign in with ChatGPT.
+                            let text = match &codex {
+                                Some((siwc, _)) => rewrites.frame(siwc, text),
+                                None => text,
+                            };
                             usage.request(&text);
                             Upstream::Text(text.into())
                         },
@@ -143,7 +207,11 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                         Upstream::Text(v) => {
                             let received_at = std::time::Instant::now();
                             let mut text = v.as_str().to_owned();
-                            if let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) { usage.observe_at(&event, received_at); }
+                            if let Ok(mut event) = serde_json::from_str::<serde_json::Value>(&text) {
+                                usage.observe_at(&event, received_at);
+                                rewrites.observe(&event);
+                                if rewrites.renamed && restore(&mut event) { text = event.to_string(); }
+                            }
                             if public && let Ok(mut event) = serde_json::from_str::<serde_json::Value>(&text) && accumulator.observe(&mut event) { text = event.to_string(); }
                             Message::Text(text.into())
                         },
@@ -172,6 +240,114 @@ pub(crate) async fn relay_with_telemetry<S, E>(
             }
         }
     }
+}
+
+/// What a request leaves to the frames that continue its response, which carry no
+/// earlier items.
+struct Kept<T> {
+    /// By `stream_id`, until the response of the request has an id.
+    pending: HashMap<Option<String>, T>,
+    /// By response id.
+    answered: HashMap<String, T>,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            answered: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Clone> Kept<T> {
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.answered.is_empty()
+    }
+
+    fn inherited(&self, frame: &serde_json::Value) -> Option<T> {
+        let id = frame["previous_response_id"].as_str()?;
+        self.answered.get(id).cloned()
+    }
+
+    fn keep(&mut self, frame: &serde_json::Value, value: Option<T>) {
+        let lane = frame["stream_id"].as_str().map(str::to_owned);
+        match value {
+            Some(value) => self.pending.insert(lane, value),
+            None => self.pending.remove(&lane),
+        };
+    }
+
+    fn observe(&mut self, event: &serde_json::Value) {
+        if event["type"] == "response.created"
+            && let Some(id) = event["response"]["id"].as_str()
+            && let Some(value) = self
+                .pending
+                .remove(&event["stream_id"].as_str().map(str::to_owned))
+        {
+            self.answered.insert(id.to_owned(), value);
+        }
+    }
+}
+
+/// [`make_plain`] and [`rewrite_for_siwc`] across the frames of a socket.
+#[derive(Default)]
+struct Rewrites {
+    /// Codex leaves `reasoning.effort` at what the conversation began with.
+    effort: Kept<String>,
+    /// The history has encrypted arguments of agent tools.
+    encrypted: Kept<()>,
+    /// A frame went upstream with the agent tools under another name.
+    renamed: bool,
+}
+
+impl Rewrites {
+    fn plain_agents(&mut self, text: String) -> String {
+        if self.encrypted.is_empty() && !may_be_encrypted(&text) {
+            return text;
+        }
+        let Ok(mut frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return text;
+        };
+        if frame["type"] != "response.create" {
+            return text;
+        }
+        let inherited = self.encrypted.inherited(&frame).is_some();
+        let plain = make_plain(&mut frame, inherited);
+        self.encrypted.keep(&frame, plain.encrypted.then_some(()));
+        self.renamed |= plain.renamed;
+        if plain.changed {
+            frame.to_string()
+        } else {
+            text
+        }
+    }
+
+    fn frame(&mut self, siwc: &Siwc, text: String) -> String {
+        if self.effort.is_empty() && !may_need_rewrite(&text) {
+            return text;
+        }
+        let Ok(mut frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return text;
+        };
+        if frame["type"] != "response.create" {
+            return text;
+        }
+        let inherited = self.effort.inherited(&frame);
+        let (changed, effort) = rewrite_for_siwc(siwc, &mut frame, inherited);
+        self.effort.keep(&frame, effort);
+        if changed { frame.to_string() } else { text }
+    }
+
+    fn observe(&mut self, event: &serde_json::Value) {
+        self.effort.observe(event);
+        self.encrypted.observe(event);
+    }
+}
+
+fn continues_a_response(frame: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(frame)
+        .is_ok_and(|frame| frame["previous_response_id"].is_string())
 }
 
 fn adapt_public_request(

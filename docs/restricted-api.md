@@ -36,6 +36,7 @@ change the policy. No wildcard proxy prefix is allowed.
 | POST | `/v1/images/edits`, `/codex/images/edits`, `/backend-api/codex/images/edits` | Image editing |
 | POST | `/v1/alpha/search`, `/codex/alpha/search`, `/backend-api/codex/alpha/search` | Standalone search |
 | POST | `/v1/audio/transcriptions`, `/transcribe`, `/backend-api/transcribe` | Audio transcription |
+| POST | `/siwc/callback` | Finish a waiting [Sign in with ChatGPT](siwc.md#in-the-gateway) |
 
 Everything else returns HTTP **403** with `error.code = "endpoint_disabled"`,
 including unknown routes, unsupported methods, and new endpoints added later.

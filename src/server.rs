@@ -1,4 +1,6 @@
-use crate::{CODEX_REV, backend::Backend, error::GatewayError, request::CreateResponse};
+use crate::{
+    CODEX_REV, backend::Backend, error::GatewayError, request::CreateResponse, siwc::Siwc,
+};
 use axum::{
     Json, Router,
     body::Body,
@@ -24,6 +26,18 @@ pub struct Gateway {
     pub max_request_bytes: usize,
     pub transfers: Option<crate::transfers::Transfers>,
     pub telemetry: Option<Arc<crate::telemetry::Telemetry>>,
+}
+
+impl Gateway {
+    /// An id for a session whose client named none. On Sign in with ChatGPT it
+    /// is a version 7 UUID, as the pi agent's are.
+    pub(crate) fn new_session_id(&self) -> String {
+        match self.backend.siwc {
+            Some(_) => uuid::Uuid::now_v7(),
+            None => uuid::Uuid::new_v4(),
+        }
+        .to_string()
+    }
 }
 
 pub fn router(gateway: Gateway) -> Router {
@@ -75,6 +89,7 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/live/sessions", post(crate::realtime::calls).get(crate::realtime::upgrade))
         .route("/v1/live/sessions/{session_id}/attach", get(crate::realtime::upgrade))
         .route("/transfers/{handle}", axum::routing::any(transfer))
+        .route(SIGN_IN_PATH, post(siwc_callback))
         .fallback(crate::native::handle)
         .layer(DefaultBodyLimit::max(max_request_bytes))
         .layer(middleware::from_fn_with_state(gateway.clone(), restricted_api_policy))
@@ -118,6 +133,7 @@ fn is_allowed_restricted_api(method: &http::Method, path: &str) -> bool {
         | "/v1/alpha/search"
         | "/codex/alpha/search"
         | "/backend-api/codex/alpha/search"
+        | SIGN_IN_PATH
         | "/v1/audio/transcriptions"
         | "/transcribe"
         | "/backend-api/transcribe" => method == Method::POST,
@@ -158,7 +174,11 @@ async fn transfer(
         .await
 }
 pub(crate) fn authorize(gateway: &Gateway, headers: &HeaderMap) -> Result<(), GatewayError> {
-    if let Some(key) = &gateway.key {
+    check_key(gateway.key.as_deref(), headers)
+}
+
+fn check_key(key: Option<&str>, headers: &HeaderMap) -> Result<(), GatewayError> {
+    if let Some(key) = key {
         let expected = format!("Bearer {key}");
         let actual = headers
             .get("x-codex-gateway-authorization")
@@ -183,6 +203,53 @@ pub(crate) fn authorize(gateway: &Gateway, headers: &HeaderMap) -> Result<(), Ga
     }
     Ok(())
 }
+/// Takes the address a Sign in with ChatGPT browser ended on, as the body.
+const SIGN_IN_PATH: &str = "/siwc/callback";
+
+async fn siwc_callback(
+    State(gateway): State<Arc<Gateway>>,
+    headers: HeaderMap,
+    address: String,
+) -> Result<Response, GatewayError> {
+    authorize(&gateway, &headers)?;
+    finish_sign_in(gateway.backend.siwc.as_ref(), address).await
+}
+
+async fn finish_sign_in(siwc: Option<&Siwc>, address: String) -> Result<Response, GatewayError> {
+    let result = match siwc {
+        Some(siwc) => siwc.paste(address).await,
+        None => None,
+    };
+    match result {
+        Some(Ok(account)) => {
+            Ok(Json(json!({"status":"signed_in", "account":account})).into_response())
+        }
+        Some(Err(error)) => Err(GatewayError::invalid(error)),
+        None => Err(GatewayError {
+            status: StatusCode::CONFLICT,
+            ..GatewayError::invalid("no Sign in with ChatGPT sign-in is waiting")
+        }),
+    }
+}
+
+/// What a gateway serves while it cannot start without a sign-in.
+pub fn sign_in_router(siwc: Siwc, key: Option<String>) -> Router {
+    Router::new()
+        .route(
+            SIGN_IN_PATH,
+            post(async move |headers: HeaderMap, address: String| {
+                check_key(key.as_deref(), &headers)?;
+                finish_sign_in(Some(&siwc), address).await
+            }),
+        )
+        .fallback(async || GatewayError {
+            upstream_response: None,
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "authentication_error",
+            message: "waiting for a login; see the gateway log".into(),
+        })
+}
+
 async fn models(
     State(gateway): State<Arc<Gateway>>,
     headers: HeaderMap,
@@ -261,7 +328,7 @@ async fn create(
         .or_else(|| headers.get("session-id"))
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(|| gateway.new_session_id());
     let lite = input.uses_responses_lite(model);
     let request = input.into_codex(model, &session_id)?;
     let usage = telemetry.start(&request.model, "responses", "http");
@@ -469,6 +536,11 @@ async fn respond(
         .inspect_err(|e| {
             usage.failure(e.code);
         })?;
+    usage.expect_faster_model(
+        running
+            .headers
+            .contains_key(crate::telemetry::FASTER_MODEL_HEADER),
+    );
     let upstream_headers = forward_response_headers(&running.headers);
     let mut accumulator = crate::output::OutputAccumulator::default();
     if stream {
@@ -478,7 +550,7 @@ async fn respond(
             let mut sequence = 0u64;
             let mut timed_out = false;
             loop {
-                match tokio::time::timeout_at(deadline, running.events.recv()).await {
+                match tokio::time::timeout_at(deadline, running.next_event()).await {
                     Ok(Some(mut event)) => {
                         usage.observe_at(&event.value, event.received_at);
                         if aggregate_output && accumulator.observe(&mut event.value) {
@@ -526,7 +598,7 @@ async fn respond(
     } else {
         let _permit = permit;
         let terminal = loop {
-            let mut event = tokio::time::timeout_at(deadline, running.events.recv())
+            let mut event = tokio::time::timeout_at(deadline, running.next_event())
                 .await
                 .map_err(|_| {
                     usage.failure("upstream_timeout");
@@ -566,6 +638,7 @@ async fn respond(
             .filter(|v| v.is_object())
             .ok_or_else(|| GatewayError::internal("terminal response missing object"))?;
         let mut response = Json(response.clone()).into_response();
+        response.headers_mut().extend(upstream_headers);
         response
             .extensions_mut()
             .insert(crate::telemetry::HttpResponseMode::Buffered);
@@ -622,7 +695,7 @@ async fn compact(
         .or_else(|| headers.get("session-id"))
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(|| gateway.new_session_id());
     let lite = input.uses_responses_lite(model);
     let mut request = input.into_codex(model, &session_id)?;
     let usage = telemetry.start(&request.model, "compact", "http");

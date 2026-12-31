@@ -3,7 +3,8 @@
 The gateway opens its own upstream connections. All request paths share cleanup
 of downstream client identity and connection-local fields, including native
 forwarding, Responses HTTP/WebSocket, Images, search, Realtime and signed transfers.
-Codex upstream clients use their own default identity headers.
+Codex upstream clients use their own default identity headers. Requests on Sign
+in with ChatGPT carry fewer: see [what is sent](siwc.md#what-is-sent).
 
 Removed client metadata includes:
 
