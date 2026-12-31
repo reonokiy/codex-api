@@ -566,6 +566,7 @@ async fn respond(
             .filter(|v| v.is_object())
             .ok_or_else(|| GatewayError::internal("terminal response missing object"))?;
         let mut response = Json(response.clone()).into_response();
+        response.headers_mut().extend(upstream_headers);
         response
             .extensions_mut()
             .insert(crate::telemetry::HttpResponseMode::Buffered);
