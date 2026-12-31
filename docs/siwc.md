@@ -139,9 +139,39 @@ A conversation whose history has encrypted arguments keeps the marked tools: the
 model cannot read those arguments without them. Its agents still get encrypted
 messages, and so need the Codex login.
 
-Apart from that, request and response bodies, `usage` (including cached and
-cache-write tokens), `prompt_cache_key`, session headers and `x-codex-turn-state`
-pass through as they do on the Codex login.
+Apart from that and [what is sent](#what-is-sent), request and response bodies
+and `usage` (including cached and cache-write tokens) pass through as they do on
+the Codex login.
+
+## What is sent
+
+A request on Sign in with ChatGPT carries only what the pi agent sends too. This
+covers Responses over HTTP and WebSocket, compaction and the model catalog.
+Requests on the Codex login go out as described elsewhere.
+
+- Headers: `authorization`, `session-id`, `x-client-request-id`, pi's
+  `user-agent` (`pi/1.12.0 (linux; node/v24.24.0; x64)`), and the plain HTTP
+  ones: `host`, `accept`, `accept-encoding`, `content-type`, `content-length`,
+  `content-encoding` (the body stays zstd-compressed) and those of the WebSocket
+  handshake. All others are dropped, among them `originator`, `version`,
+  `thread-id`, `openai-beta`, `traceparent`, `x-codex-*`, `x-openai-*` and
+  `x-stainless-*`. `x-codex-turn-state` still reaches the client, but is not sent
+  back.
+- Body: `client_metadata` is taken out, the `ws_request_header_*` entries of a
+  WebSocket frame with it.
+- Ids: the client's `session-id`, `x-client-request-id` and `prompt_cache_key`
+  are not sent as they are. Each is replaced with a UUID made from the id and a
+  seed by HMAC-SHA256. The same id always gives the same result, so a
+  conversation keeps its cache and its session. A version 7 UUID keeps its time
+  and stays version 7, anything else comes out as version 4. A session id the
+  gateway makes itself is version 7, and `x-client-request-id` is the session id
+  when the client sent none. An answer can name the replacement, in
+  `response.prompt_cache_key`.
+
+The seed is `--siwc-seed` or `CODEX_GATEWAY_SIWC_SEED`, `0` unless set. It is no
+secret. Gateways with different seeds send different ids for the same one.
+Changing the seed changes every id, which costs a running conversation its cache
+once.
 
 ## Differences from the Codex login
 

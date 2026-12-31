@@ -2,21 +2,26 @@
 //! <https://developers.openai.com/siwc/token-sharing-open-source>
 use anyhow::{Context, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use codex_http_client::{ClientRouteClass, HttpClientFactory};
+use codex_client::{HttpTransport, Request, Response, StreamResponse, TransportError};
+use codex_http_client::{
+    ClientRouteClass, HttpClientFactory, ReqwestTransport, RouteAwareClientPool,
+};
 use codex_login::default_client::{ClientRedirectPolicy, create_client_for_route};
+use hmac::{Hmac, Mac};
 use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{Mutex, mpsc, oneshot, watch},
 };
+use uuid::Uuid;
 
 const FILE: &str = "siwc.json";
 const AGENT_NAME: &str = "Codex API";
@@ -174,12 +179,36 @@ impl Attempt {
     }
 }
 
+/// What the pi agent calls itself.
+const USER_AGENT: &str = "pi/1.12.0 (linux; node/v24.24.0; x64)";
+
+/// HTTP for requests on this login: [`Siwc::as_pi`] headers, on a client that
+/// adds none of its own, as Codex's does.
+#[derive(Clone)]
+pub(crate) struct SiwcTransport {
+    siwc: Siwc,
+    inner: ReqwestTransport,
+}
+
+impl HttpTransport for SiwcTransport {
+    async fn execute(&self, mut request: Request) -> Result<Response, TransportError> {
+        self.siwc.as_pi(&mut request.headers);
+        self.inner.execute(request).await
+    }
+    async fn stream(&self, mut request: Request) -> Result<StreamResponse, TransportError> {
+        self.siwc.as_pi(&mut request.headers);
+        self.inner.stream(request).await
+    }
+}
+
 /// The login stored in `CODEX_HOME/siwc.json`.
 #[derive(Clone)]
 pub struct Siwc {
     path: PathBuf,
     refreshing: Arc<Mutex<()>>,
     pending: Arc<watch::Sender<Option<Pending>>>,
+    transport: Arc<OnceLock<ReqwestTransport>>,
+    id_seed: Arc<str>,
 }
 
 impl Siwc {
@@ -188,6 +217,80 @@ impl Siwc {
             path: codex_home.join(FILE),
             refreshing: Default::default(),
             pending: Arc::new(watch::Sender::new(None)),
+            transport: Default::default(),
+            id_seed: "0".into(),
+        }
+    }
+
+    /// The seed of [`Self::map_id`], `0` unless set.
+    pub fn set_id_seed(&mut self, seed: &str) {
+        self.id_seed = seed.into();
+    }
+
+    /// The id that goes upstream in place of `id`: the same one for the same seed
+    /// and input. A version 7 UUID keeps its time and stays version 7; anything
+    /// else comes out as a version 4 UUID.
+    pub(crate) fn map_id(&self, id: &[u8]) -> String {
+        let uuid = Uuid::try_parse_ascii(id).ok();
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.id_seed.as_bytes())
+            .expect("HMAC takes a key of any length");
+        mac.update(uuid.as_ref().map_or(id, |uuid| uuid.as_bytes()));
+        let mut mapped = [0; 16];
+        mapped.copy_from_slice(&mac.finalize().into_bytes()[..16]);
+        let timed = uuid.filter(|uuid| uuid.get_version() == Some(uuid::Version::SortRand));
+        if let Some(uuid) = timed {
+            mapped[..6].copy_from_slice(&uuid.as_bytes()[..6]);
+        }
+        let version = if timed.is_some() { 0x70 } else { 0x40 };
+        mapped[6] = mapped[6] & 0x0f | version;
+        mapped[8] = mapped[8] & 0x3f | 0x80;
+        Uuid::from_bytes(mapped).to_string()
+    }
+
+    /// Leaves of the headers of a request on this login only those the pi agent
+    /// sends too, under its name, with the client's ids mapped by
+    /// [`Self::map_id`]. `authorization` comes from [`Bearer`].
+    pub(crate) fn as_pi(&self, headers: &mut HeaderMap) {
+        let mut kept = HeaderMap::new();
+        for name in [
+            "authorization",
+            "accept",
+            "content-type",
+            "content-encoding",
+        ] {
+            if let Some(value) = headers.get(name) {
+                kept.insert(name, value.clone());
+            }
+        }
+        for name in ["session-id", "x-client-request-id"] {
+            if let Some(value) = headers.get(name)
+                && let Ok(id) = HeaderValue::from_str(&self.map_id(value.as_bytes()))
+            {
+                kept.insert(name, id);
+            }
+        }
+        // pi sends the session id as both.
+        if !kept.contains_key("x-client-request-id")
+            && let Some(id) = kept.get("session-id")
+        {
+            kept.insert("x-client-request-id", id.clone());
+        }
+        kept.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static(USER_AGENT),
+        );
+        *headers = kept;
+    }
+
+    /// One connection pool for all requests.
+    pub(crate) fn transport(&self, factory: &HttpClientFactory) -> SiwcTransport {
+        let transport = self.transport.get_or_init(|| {
+            let pool = RouteAwareClientPool::new(factory.clone(), ClientRouteClass::Api);
+            ReqwestTransport::from_route_aware_client_pool(pool)
+        });
+        SiwcTransport {
+            siwc: self.clone(),
+            inner: transport.clone(),
         }
     }
 
@@ -714,5 +817,29 @@ mod tests {
             "oaiapp_2"
         );
         assert!(parse_callback(returning, "s", None).is_err());
+    }
+
+    #[test]
+    fn ids_keep_their_time_and_depend_on_the_seed() {
+        let mut siwc = Siwc::new(Path::new("unused"));
+        let id = b"01a2cc96-f4ef-73b8-bbc4-ed6e5e9ddd21";
+        for (seed, mapped) in [
+            ("seed-a", "01a2cc96-f4ef-74bc-8c70-61ddc864f462"),
+            ("seed-b", "01a2cc96-f4ef-7481-9781-5cc86898fae3"),
+            ("5", "01a2cc96-f4ef-7193-9f2e-d111ff35e69c"),
+            ("9", "01a2cc96-f4ef-7658-a148-64d96326904b"),
+        ] {
+            siwc.set_id_seed(seed);
+            assert_eq!(siwc.map_id(id), mapped, "seed {seed}");
+        }
+        siwc.set_id_seed("seed-a");
+        assert_eq!(
+            siwc.map_id(b"560a0e8a-38a8-4c6a-84d3-671a3d3bf298"),
+            "98c4cf2f-7c31-40f2-8cf9-bef6b24ea0d1"
+        );
+        // What is no UUID still comes out as one, the same one each time.
+        let other = Uuid::parse_str(&siwc.map_id(b"cache-1")).unwrap();
+        assert_eq!(other.get_version(), Some(uuid::Version::Random));
+        assert_eq!(siwc.map_id(b"cache-1"), other.to_string());
     }
 }

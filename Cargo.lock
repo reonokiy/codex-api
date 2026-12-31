@@ -1495,6 +1495,7 @@ dependencies = [
  "codex-websocket-client",
  "eventsource-stream",
  "futures",
+ "hmac 0.12.1",
  "http 1.4.0",
  "http-body 1.0.1",
  "opentelemetry",

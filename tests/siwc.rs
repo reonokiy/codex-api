@@ -164,9 +164,11 @@ async fn responses_use_siwc_and_refresh_once_while_account_apis_keep_codex() {
     let (_, headers, body) = &calls[2];
     assert_eq!(headers["authorization"], "Bearer second");
     assert!(headers.get("chatgpt-account-id").is_none());
-    assert_eq!(headers["session-id"], "session-1");
+    // The client's ids are not sent as they are.
+    assert_ne!(headers["session-id"], "session-1");
+    assert_eq!(headers["x-client-request-id"], headers["session-id"]);
     let body: Value = serde_json::from_slice(body).unwrap();
-    assert_eq!(body["prompt_cache_key"], "cache-1");
+    assert_ne!(body["prompt_cache_key"], "cache-1");
     let account = &calls[3].1;
     assert_ne!(account["authorization"], "Bearer second");
     assert!(account.contains_key("chatgpt-account-id"));
@@ -1000,6 +1002,239 @@ async fn signs_in_from_a_pasted_callback_address() {
         .unwrap();
     let served = send().await.unwrap().error_for_status().unwrap();
     assert!(served.text().await.unwrap().contains("response.completed"));
+    gateway.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn siwc_requests_carry_only_what_pi_sends() {
+    let received = Arc::new(Mutex::new(Vec::<(String, HeaderMap, Value)>::new()));
+    let seen = received.clone();
+    let completed = json!({"type":"response.completed","response":{"id":"r","object":"response",
+        "status":"completed","output":[]}})
+    .to_string();
+    let upstream = Router::new().fallback(
+        move |uri: Uri,
+              headers: HeaderMap,
+              ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+              body: Bytes| {
+            let (seen, completed) = (seen.clone(), completed.clone());
+            async move {
+                let path = uri.path().to_owned();
+                match ws {
+                    Ok(ws) => ws.on_upgrade(move |mut socket| async move {
+                        seen.lock()
+                            .unwrap()
+                            .push(("socket".into(), headers, Value::Null));
+                        while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                            let frame = serde_json::from_str(&text).unwrap();
+                            seen.lock()
+                                .unwrap()
+                                .push(("frame".into(), HeaderMap::new(), frame));
+                            let reply = Message::Text(completed.clone().into());
+                            socket.send(reply).await.unwrap();
+                        }
+                    }),
+                    Err(_) => {
+                        let body = match headers.get("content-encoding") {
+                            Some(_) => zstd::decode_all(body.as_ref()).unwrap().into(),
+                            None => body,
+                        };
+                        let body = serde_json::from_slice(&body).unwrap_or_default();
+                        seen.lock().unwrap().push((path.clone(), headers, body));
+                        if path == "/models" {
+                            return respond(
+                                StatusCode::OK,
+                                "application/json",
+                                r#"{"models":[]}"#.into(),
+                            );
+                        }
+                        respond(
+                            StatusCode::OK,
+                            "text/event-stream",
+                            format!("event: response.completed\ndata: {completed}\n\n"),
+                        )
+                    }
+                }
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let mut siwc = Siwc::new(home.path());
+    siwc.save(
+        &Credential::import(
+            r#"{"client_id":"oaiapp_1","access_token":"siwc","refresh_token":"refresh-1"}"#,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    siwc.set_id_seed("5");
+    let auth =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let (gateway_url, gateway) = serve(Backend {
+        provider: create_model_provider(
+            ModelProviderInfo::create_openai_provider(Some(url.clone())),
+            Some(auth.clone()),
+        ),
+        auth,
+        factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        api_transport: Default::default(),
+        chatgpt_base_url: url.clone(),
+        platform_base_url: url.clone(),
+        auth_base_url: url.clone(),
+        subscription_only: true,
+        compression: true,
+        agent_identity_policy: codex_login::AgentIdentityAuthPolicy::JwtOnly,
+        siwc: Some(siwc),
+    })
+    .await;
+
+    // Everything Codex sends, and an SDK's headers on top.
+    let id = "01a2cc96-f4ef-73b8-bbc4-ed6e5e9ddd21";
+    let mapped = "01a2cc96-f4ef-7193-9f2e-d111ff35e69c";
+    let codex: HeaderMap = [
+        ("user-agent", "codex_cli_rs/1"),
+        ("originator", "codex_cli_rs"),
+        ("version", "1"),
+        ("session-id", id),
+        ("thread-id", id),
+        ("openai-beta", "responses_websockets=2026-02-06"),
+        ("traceparent", "00-1-2-01"),
+        ("tracestate", "a=b"),
+        ("x-oai-attestation", "a"),
+        ("x-codex-installation-id", "machine"),
+        ("x-codex-turn-metadata", "{}"),
+        ("x-codex-turn-state", "sticky"),
+        ("x-codex-window-id", "w"),
+        ("x-openai-subagent", "review"),
+        ("x-openai-internal-codex-responses-lite", "true"),
+        ("x-responsesapi-include-timing-metrics", "true"),
+        ("x-stainless-lang", "js"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
+    .collect();
+    let body = json!({"model":"gpt-5.1","stream":true,"input":[],"prompt_cache_key":id,
+        "client_metadata":{"x-codex-installation-id":"machine",
+            "ws_request_header_x_openai_internal_codex_responses_lite":"true"}});
+    let client = reqwest::Client::new();
+    let post = async |path: &str, headers: HeaderMap, body: &Value| {
+        client
+            .post(format!("{gateway_url}{path}"))
+            .headers(headers)
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    };
+    post("/codex/responses", codex.clone(), &body).await;
+    // A client that names no session: the gateway makes one.
+    let model = codex_models_manager::bundled_models_response()
+        .unwrap()
+        .models[0]
+        .slug
+        .clone();
+    post(
+        "/v1/responses",
+        HeaderMap::new(),
+        &json!({"model":model,"input":"hi","stream":true}),
+    )
+    .await;
+    client
+        .get(format!("{gateway_url}/v1/models?client_version=1"))
+        .headers(codex.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let socket_url = format!("{}/codex/responses", gateway_url.replacen("http", "ws", 1));
+    let mut handshake =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(socket_url)
+            .unwrap();
+    handshake.headers_mut().extend(codex.clone());
+    let (mut socket, _) = tokio_tungstenite::connect_async(handshake).await.unwrap();
+    let mut frame = body.clone();
+    frame["type"] = "response.create".into();
+    socket.send(frame.to_string().into()).await.unwrap();
+    socket.next().await.unwrap().unwrap();
+    // What only the Codex login serves goes there as the client sent it.
+    let mut refused = body.clone();
+    refused["tools"] = json!([{"type":"image_generation"}]);
+    post("/codex/responses", codex.clone(), &refused).await;
+
+    let received = received.lock().unwrap();
+    let names = |headers: &HeaderMap| {
+        let mut names: Vec<_> = headers.keys().map(|name| name.as_str()).collect();
+        names.sort();
+        names.join(" ")
+    };
+    let pi = |headers: &HeaderMap| {
+        assert_eq!(headers["authorization"], "Bearer siwc");
+        assert_eq!(
+            headers["user-agent"],
+            "pi/1.12.0 (linux; node/v24.24.0; x64)"
+        );
+    };
+    let [native, adapted, models, socket, frame, codex_login] = &received[..] else {
+        panic!("{received:?}");
+    };
+    let posted = "accept accept-encoding authorization content-encoding content-length \
+        content-type host session-id user-agent x-client-request-id";
+    for (_, headers, _) in [native, adapted] {
+        pi(headers);
+        assert_eq!(names(headers), posted);
+        assert_eq!(headers["content-encoding"], "zstd");
+    }
+    assert_eq!(native.1["session-id"], mapped);
+    assert_eq!(native.1["x-client-request-id"], mapped);
+    assert_eq!(native.2["prompt_cache_key"], mapped);
+    assert!(native.2.get("client_metadata").is_none(), "{}", native.2);
+    let made = adapted.1["session-id"].to_str().unwrap();
+    assert_eq!(made.as_bytes()[14], b'7', "{made}");
+    assert_eq!(adapted.1["x-client-request-id"], made);
+    assert_eq!(adapted.2["prompt_cache_key"], made);
+    assert!(adapted.2.get("client_metadata").is_none(), "{}", adapted.2);
+    pi(&models.1);
+    assert_eq!(
+        names(&models.1),
+        "accept accept-encoding authorization host session-id user-agent x-client-request-id"
+    );
+    pi(&socket.1);
+    assert_eq!(
+        names(&socket.1),
+        "authorization connection host sec-websocket-extensions sec-websocket-key \
+        sec-websocket-version session-id upgrade user-agent x-client-request-id"
+    );
+    assert_eq!(socket.1["session-id"], mapped);
+    assert_eq!(frame.2["prompt_cache_key"], mapped);
+    assert!(frame.2.get("client_metadata").is_none(), "{}", frame.2);
+    let headers = &codex_login.1;
+    assert_ne!(headers["authorization"], "Bearer siwc");
+    for name in [
+        "session-id",
+        "thread-id",
+        "x-codex-installation-id",
+        "x-codex-turn-state",
+    ] {
+        assert_eq!(headers[name], codex[name], "{name}");
+    }
+    assert_ne!(
+        headers["user-agent"],
+        "pi/1.12.0 (linux; node/v24.24.0; x64)"
+    );
+    assert!(headers.contains_key("originator"));
+    assert_eq!(codex_login.2["prompt_cache_key"], id);
+    assert_eq!(codex_login.2["client_metadata"], body["client_metadata"]);
     gateway.abort();
     upstream.abort();
 }

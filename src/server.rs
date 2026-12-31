@@ -28,6 +28,18 @@ pub struct Gateway {
     pub telemetry: Option<Arc<crate::telemetry::Telemetry>>,
 }
 
+impl Gateway {
+    /// An id for a session whose client named none. On Sign in with ChatGPT it
+    /// is a version 7 UUID, as the pi agent's are.
+    pub(crate) fn new_session_id(&self) -> String {
+        match self.backend.siwc {
+            Some(_) => uuid::Uuid::now_v7(),
+            None => uuid::Uuid::new_v4(),
+        }
+        .to_string()
+    }
+}
+
 pub fn router(gateway: Gateway) -> Router {
     let max_request_bytes = gateway.max_request_bytes;
     let gateway = Arc::new(gateway);
@@ -316,7 +328,7 @@ async fn create(
         .or_else(|| headers.get("session-id"))
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(|| gateway.new_session_id());
     let lite = input.uses_responses_lite(model);
     let request = input.into_codex(model, &session_id)?;
     let usage = telemetry.start(&request.model, "responses", "http");
@@ -683,7 +695,7 @@ async fn compact(
         .or_else(|| headers.get("session-id"))
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(|| gateway.new_session_id());
     let lite = input.uses_responses_lite(model);
     let mut request = input.into_codex(model, &session_id)?;
     let usage = telemetry.start(&request.model, "compact", "http");

@@ -6,6 +6,7 @@ use crate::{
     server::{
         Gateway, authorize, forward_request_headers, forward_response_headers, timeout_error,
     },
+    siwc::Siwc,
 };
 use axum::{
     extract::{
@@ -50,9 +51,9 @@ pub async fn upgrade(
     let idle = gateway.timeout;
     // A connection on Sign in with ChatGPT moves to the Codex login when a request needs it.
     let codex_headers = forward_request_headers(&headers);
-    let codex = gateway.backend.siwc.is_some().then(|| {
+    let codex = gateway.backend.siwc.clone().map(|siwc| {
         let gateway = gateway.clone();
-        Box::new(move |refused| {
+        let switch = Box::new(move |refused| {
             let (gateway, headers) = (gateway.clone(), codex_headers.clone());
             async move {
                 gateway
@@ -61,14 +62,15 @@ pub async fn upgrade(
                     .await
             }
             .boxed()
-        }) as CodexSwitch<codex_websocket_client::WebSocketConnection>
+        }) as CodexSwitch<codex_websocket_client::WebSocketConnection>;
+        (siwc, switch)
     });
     let public = uri.path().starts_with("/v1/");
     let session = headers
         .get("thread-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(|| gateway.new_session_id());
     let mut response = ws
         .max_message_size(gateway.max_request_bytes)
         .max_frame_size(gateway.max_request_bytes)
@@ -128,7 +130,8 @@ pub(crate) async fn relay_with_telemetry<S, E>(
     models: &[codex_protocol::openai_models::ModelInfo],
     session: &str,
     telemetry: crate::telemetry::RequestTelemetry,
-    mut codex: Option<CodexSwitch<S>>,
+    // Set while the upstream is on Sign in with ChatGPT.
+    mut codex: Option<(Siwc, CodexSwitch<S>)>,
 ) where
     S: futures::Stream<Item = Result<Upstream, E>> + futures::Sink<Upstream> + Unpin,
 {
@@ -155,7 +158,7 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                             } else { v.as_str().to_owned() };
                             // On either login, as over HTTP.
                             let text = if has_siwc { rewrites.plain_agents(text) } else { text };
-                            if let Some(connect) = codex.as_mut() && let Some(refused) = refused_by_siwc(&text) {
+                            if let Some((_, connect)) = codex.as_mut() && let Some(refused) = refused_by_siwc(&text) {
                                 match connect(refused).await {
                                     Ok(connected) => {
                                         upstream = connected;
@@ -183,7 +186,10 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                                 }
                             }
                             // Still on Sign in with ChatGPT.
-                            let text = if codex.is_some() { rewrites.frame(text) } else { text };
+                            let text = match &codex {
+                                Some((siwc, _)) => rewrites.frame(siwc, text),
+                                None => text,
+                            };
                             usage.request(&text);
                             Upstream::Text(text.into())
                         },
@@ -317,7 +323,7 @@ impl Rewrites {
         }
     }
 
-    fn frame(&mut self, text: String) -> String {
+    fn frame(&mut self, siwc: &Siwc, text: String) -> String {
         if self.effort.is_empty() && !may_need_rewrite(&text) {
             return text;
         }
@@ -328,7 +334,7 @@ impl Rewrites {
             return text;
         }
         let inherited = self.effort.inherited(&frame);
-        let (changed, effort) = rewrite_for_siwc(&mut frame, inherited);
+        let (changed, effort) = rewrite_for_siwc(siwc, &mut frame, inherited);
         self.effort.keep(&frame, effort);
         if changed { frame.to_string() } else { text }
     }

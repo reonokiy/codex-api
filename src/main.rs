@@ -21,6 +21,10 @@ struct Args {
     listen: SocketAddr,
     #[arg(long, env = "CODEX_HOME", global = true)]
     codex_home: Option<PathBuf>,
+    /// Sign in with ChatGPT: seed of the ids sent in place of the client's
+    /// [default: 0].
+    #[arg(long, env = "CODEX_GATEWAY_SIWC_SEED")]
+    siwc_seed: Option<String>,
     #[arg(long, default_value_t=4, value_parser=clap::value_parser!(u16).range(1..))]
     max_concurrency: u16,
     #[arg(long, default_value_t=300, value_parser=clap::value_parser!(u64).range(1..))]
@@ -126,7 +130,10 @@ async fn main() -> anyhow::Result<()> {
     let mut stop = Box::pin(stop_signal());
     let load = async {
         let home = home(args.codex_home)?;
-        let backend = load_backend_with_device_login(home, args.listen, key.clone()).await?;
+        let mut backend = load_backend_with_device_login(home, args.listen, key.clone()).await?;
+        if let (Some(siwc), Some(seed)) = (&mut backend.siwc, &args.siwc_seed) {
+            siwc.set_id_seed(seed);
+        }
         let models = backend
             .model_catalog(timeout.min(Duration::from_secs(30)))
             .await?;

@@ -7,6 +7,7 @@ use crate::{
 use codex_api::{
     ApiError, Compression, ReqwestTransport, ResponsesApiRequest, ResponsesClient, ResponsesOptions,
 };
+use codex_client::HttpTransport;
 use codex_http_client::{ClientRouteClass, HttpClientFactory};
 use codex_login::{
     AuthManager,
@@ -119,10 +120,15 @@ impl Backend {
             .map_err(GatewayError::internal)
     }
 
+    /// Where requests on Sign in with ChatGPT go.
     fn platform_provider(&self) -> Result<codex_api::Provider, GatewayError> {
-        ModelProviderInfo::create_openai_provider(Some(self.platform_base_url.clone()))
-            .to_api_provider(None)
-            .map_err(GatewayError::internal)
+        let mut provider =
+            ModelProviderInfo::create_openai_provider(Some(self.platform_base_url.clone()))
+                .to_api_provider(None)
+                .map_err(GatewayError::internal)?;
+        // Codex's `version`, and an organization and project from the environment.
+        provider.headers.clear();
+        Ok(provider)
     }
 
     /// The Sign in with ChatGPT login to send this Responses body on. A request it
@@ -216,6 +222,8 @@ impl Backend {
         if endpoint == "/responses"
             && let Some(siwc) = &self.siwc
         {
+            let mut headers = headers;
+            siwc.as_pi(&mut headers);
             let mut rejected = None;
             loop {
                 let (token, bearer) = self.siwc_auth(siwc, rejected.as_deref()).await?;
@@ -225,7 +233,7 @@ impl Backend {
                     .connect_raw_with_query(
                         &self.factory,
                         headers.clone(),
-                        codex_login::default_client::default_headers(),
+                        http::HeaderMap::new(),
                         endpoint,
                         query,
                     )
@@ -342,11 +350,8 @@ impl Backend {
                 let resolved = self.platform_provider()?;
                 let url =
                     codex_api::ModelsClient::<ReqwestTransport>::request_url(&resolved, version);
-                let client = codex_api::ModelsClient::new(
-                    self.api_transport().await?.clone(),
-                    resolved,
-                    bearer,
-                );
+                let client =
+                    codex_api::ModelsClient::new(siwc.transport(&self.factory), resolved, bearer);
                 match client
                     .list_models_raw(url, headers.clone(), Some(16 * 1024 * 1024))
                     .await
@@ -528,19 +533,25 @@ impl Backend {
 
     async fn start_prepared(
         &self,
-        adapted: Adapted,
+        mut adapted: Adapted,
         mut native: Native,
     ) -> Result<RunningResponse, GatewayError> {
         let body = native.as_ref().map(|(body, _)| body.get());
         if let Some(siwc) = self.siwc_for(body).await? {
-            // Only a native request can hold these items; the public adapter
-            // accepts no such input.
+            if let Some((request, _)) = &mut adapted {
+                request.client_metadata = None;
+                if let Some(key) = &mut request.prompt_cache_key {
+                    *key = siwc.map_id(key.as_bytes());
+                }
+            }
+            // Only a native request can hold items to rewrite; the public
+            // adapter accepts no such input.
             if let Some((body, _)) = &mut native
                 && may_need_rewrite(body.get())
             {
                 let mut value: Value =
                     serde_json::from_str(body.get()).map_err(GatewayError::internal)?;
-                if rewrite_for_siwc(&mut value, None).0 {
+                if rewrite_for_siwc(siwc, &mut value, None).0 {
                     *body =
                         serde_json::value::to_raw_value(&value).map_err(GatewayError::internal)?;
                 }
@@ -560,6 +571,7 @@ impl Backend {
                         compression,
                         &adapted,
                         &native,
+                        siwc.transport(&self.factory),
                     )
                     .await?
                 {
@@ -601,7 +613,7 @@ impl Backend {
                 .map_err(GatewayError::internal)?
                 .auth;
             // Share connection pools across requests while resolving credentials per attempt.
-            self.api_transport().await?;
+            let http = self.api_transport().await?.clone();
             if *auth_changes.borrow() != revision {
                 continue;
             }
@@ -611,7 +623,7 @@ impl Backend {
                 Compression::None
             };
             match self
-                .send(resolved, api_auth, compression, &adapted, &native)
+                .send(resolved, api_auth, compression, &adapted, &native, http)
                 .await?
             {
                 Ok(running) => return Ok(running),
@@ -633,13 +645,13 @@ impl Backend {
         compression: Compression,
         adapted: &Adapted,
         native: &Native,
+        http: impl HttpTransport,
     ) -> Result<Result<RunningResponse, ApiError>, GatewayError> {
-        let http = self.api_transport().await?;
         let (sender, receiver) = mpsc::channel(8);
         let response_headers = Arc::new(OnceLock::new());
         let transport = TapTransport {
             response_headers: response_headers.clone(),
-            inner: http.clone(),
+            inner: http,
             sender,
         };
         let client = ResponsesClient::new(transport, provider, auth);
@@ -721,13 +733,17 @@ pub(crate) fn may_need_rewrite(body: &str) -> bool {
         "\"configuration_update\"",
         "\"agent_message\"",
         "\"image_generation_call\"",
+        "\"client_metadata\"",
+        "\"prompt_cache_key\"",
     ]
     .iter()
     .any(|name| body.contains(name))
 }
 
-/// Puts what Sign in with ChatGPT refuses, and can be said another way, the way
-/// it accepts:
+/// Makes a body the one that goes on Sign in with ChatGPT. `client_metadata`,
+/// which the pi agent does not send, is dropped, `prompt_cache_key`, where Codex
+/// puts its session id, is mapped like the ids in the headers, and what the login
+/// refuses and can be said another way is put the way it accepts:
 ///
 /// - a `configuration_update` item changes the reasoning effort from its place in
 ///   the history on. It is dropped, and the last one's effort, or else
@@ -736,11 +752,24 @@ pub(crate) fn may_need_rewrite(body: &str) -> bool {
 ///
 /// Returns whether the body changed, and the effort it put there.
 pub(crate) fn rewrite_for_siwc(
+    siwc: &Siwc,
     body: &mut Value,
     inherited: Option<String>,
 ) -> (bool, Option<String>) {
     let mut effort = inherited;
     let mut changed = false;
+    if let Some(body) = body.as_object_mut() {
+        let fields = body.len();
+        // `remove` would move the last field into its place.
+        body.retain(|name, _| name != "client_metadata");
+        changed = body.len() != fields;
+    }
+    if let Some(key) = body.get_mut("prompt_cache_key")
+        && let Some(id) = key.as_str()
+    {
+        *key = siwc.map_id(id.as_bytes()).into();
+        changed = true;
+    }
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
         input.retain_mut(|item| {
             if let Some(message) = as_user_message(item) {

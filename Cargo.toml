@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_ignored = "=0.1.14"
 sha2 = "0.10"
+hmac = "0.12"
 tokio = { version = "1", features = ["full"] }
 toml = "0.9.5"
 url = "2"
@@ -32,7 +33,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 opentelemetry = "0.31"
 opentelemetry_sdk = "0.31"
 opentelemetry-otlp = { version = "0.31", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
-uuid = { version = "1", features = ["v4", "v5"] }
+uuid = { version = "1", features = ["v4", "v5", "v7"] }
 codex-api = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
 codex-client = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
 codex-http-client = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
