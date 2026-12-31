@@ -158,7 +158,8 @@ Requests on the Codex login go out as described elsewhere.
   `x-stainless-*`. `x-codex-turn-state` still reaches the client, but is not sent
   back.
 - Body: `client_metadata` is taken out, the `ws_request_header_*` entries of a
-  WebSocket frame with it.
+  WebSocket frame with it, and so is each input item's
+  `internal_chat_message_metadata_passthrough`.
 - Ids: the client's `session-id`, `x-client-request-id` and `prompt_cache_key`
   are not sent as they are. Each is replaced with a UUID made from the id and a
   seed by HMAC-SHA256. The same id always gives the same result, so a
@@ -167,6 +168,11 @@ Requests on the Codex login go out as described elsewhere.
   gateway makes itself is version 7, and `x-client-request-id` is the session id
   when the client sent none. An answer can name the replacement, in
   `response.prompt_cache_key`.
+- Item ids: where an input item's `id` ends in a UUID, as those Codex makes do
+  (`msg_…`, `at_…`, `fco_…`), the UUID is replaced the same way and the prefix
+  stays. The ids OpenAI makes have no UUID and go back unchanged, as do
+  `call_id` and `previous_response_id`; the upstream refuses encrypted content
+  under another id.
 
 The seed is `--siwc-seed` or `CODEX_GATEWAY_SIWC_SEED`, `0` unless set. It is no
 secret. Gateways with different seeds send different ids for the same one.

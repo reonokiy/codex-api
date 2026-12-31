@@ -1118,7 +1118,25 @@ async fn siwc_requests_carry_only_what_pi_sends() {
     .into_iter()
     .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
     .collect();
-    let body = json!({"model":"gpt-5.1","stream":true,"input":[],"prompt_cache_key":id,
+    // Items as Codex makes them, and as OpenAI does.
+    let server = "rs_0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b";
+    let input = json!([
+        {"type":"message","id":format!("msg_{id}"),"role":"user",
+            "content":[{"type":"input_text","text":"hi"}],
+            "internal_chat_message_metadata_passthrough":{"turn_id":id}},
+        {"type":"reasoning","id":server,"summary":[],"encrypted_content":"x"},
+        {"type":"function_call","id":"fc_1","call_id":"call_1","name":"f","arguments":"{}"},
+        {"type":"function_call_output","id":format!("fco_{id}"),"call_id":"call_1",
+            "output":"ok"},
+    ]);
+    let mut sent = input.clone();
+    sent[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("internal_chat_message_metadata_passthrough");
+    sent[0]["id"] = format!("msg_{mapped}").into();
+    sent[3]["id"] = format!("fco_{mapped}").into();
+    let body = json!({"model":"gpt-5.1","stream":true,"input":input,"prompt_cache_key":id,
         "client_metadata":{"x-codex-installation-id":"machine",
             "ws_request_header_x_openai_internal_codex_responses_lite":"true"}});
     let client = reqwest::Client::new();
@@ -1137,7 +1155,8 @@ async fn siwc_requests_carry_only_what_pi_sends() {
             .unwrap();
     };
     post("/codex/responses", codex.clone(), &body).await;
-    // A client that names no session: the gateway makes one.
+    // A client that names no session: the gateway makes one. The hosted search
+    // keeps the request off Responses Lite, which the adapter sends otherwise.
     let model = codex_models_manager::bundled_models_response()
         .unwrap()
         .models[0]
@@ -1146,7 +1165,9 @@ async fn siwc_requests_carry_only_what_pi_sends() {
     post(
         "/v1/responses",
         HeaderMap::new(),
-        &json!({"model":model,"input":"hi","stream":true}),
+        &json!({"model":model,"stream":true,"tools":[{"type":"web_search"}],
+            "input":[{"type":"message","id":format!("msg_{id}"),"role":"user","content":"hi",
+                "internal_chat_message_metadata_passthrough":{"turn_id":id}}]}),
     )
     .await;
     client
@@ -1198,11 +1219,18 @@ async fn siwc_requests_carry_only_what_pi_sends() {
     assert_eq!(native.1["session-id"], mapped);
     assert_eq!(native.1["x-client-request-id"], mapped);
     assert_eq!(native.2["prompt_cache_key"], mapped);
+    assert_eq!(native.2["input"], sent);
     assert!(native.2.get("client_metadata").is_none(), "{}", native.2);
     let made = adapted.1["session-id"].to_str().unwrap();
     assert_eq!(made.as_bytes()[14], b'7', "{made}");
     assert_eq!(adapted.1["x-client-request-id"], made);
     assert_eq!(adapted.2["prompt_cache_key"], made);
+    // Neither are the items the gateway adds.
+    let added = adapted.2["input"].to_string();
+    assert!(!added.contains("internal_chat_message_metadata"), "{added}");
+    assert!(!added.contains(id), "{added}");
+    assert!(added.contains(&format!("msg_{mapped}")), "{added}");
+    assert_eq!(adapted.2["tools"][0]["type"], "web_search");
     assert!(adapted.2.get("client_metadata").is_none(), "{}", adapted.2);
     pi(&models.1);
     assert_eq!(
@@ -1217,6 +1245,7 @@ async fn siwc_requests_carry_only_what_pi_sends() {
     );
     assert_eq!(socket.1["session-id"], mapped);
     assert_eq!(frame.2["prompt_cache_key"], mapped);
+    assert_eq!(frame.2["input"], sent);
     assert!(frame.2.get("client_metadata").is_none(), "{}", frame.2);
     let headers = &codex_login.1;
     assert_ne!(headers["authorization"], "Bearer siwc");
@@ -1234,6 +1263,7 @@ async fn siwc_requests_carry_only_what_pi_sends() {
     );
     assert!(headers.contains_key("originator"));
     assert_eq!(codex_login.2["prompt_cache_key"], id);
+    assert_eq!(codex_login.2["input"], input);
     assert_eq!(codex_login.2["client_metadata"], body["client_metadata"]);
     gateway.abort();
     upstream.abort();

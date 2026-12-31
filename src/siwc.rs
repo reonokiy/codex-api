@@ -247,6 +247,16 @@ impl Siwc {
         Uuid::from_bytes(mapped).to_string()
     }
 
+    /// An item id with the client's UUID, at its end, mapped by [`Self::map_id`].
+    /// `None` for an id without one, as those OpenAI makes are: these have to go
+    /// back unchanged, encrypted content being bound to them.
+    pub(crate) fn map_item_id(&self, id: &str) -> Option<String> {
+        let (prefix, uuid) = id.split_at_checked(id.len().checked_sub(36)?)?;
+        let prefixed = prefix.is_empty() || prefix.ends_with('_');
+        (prefixed && Uuid::try_parse(uuid).is_ok())
+            .then(|| format!("{prefix}{}", self.map_id(uuid.as_bytes())))
+    }
+
     /// Leaves of the headers of a request on this login only those the pi agent
     /// sends too, under its name, with the client's ids mapped by
     /// [`Self::map_id`]. `authorization` comes from [`Bearer`].
@@ -837,6 +847,19 @@ mod tests {
             siwc.map_id(b"560a0e8a-38a8-4c6a-84d3-671a3d3bf298"),
             "98c4cf2f-7c31-40f2-8cf9-bef6b24ea0d1"
         );
+        // In an item id only the UUID changes. OpenAI's own ids have none.
+        assert_eq!(
+            siwc.map_item_id("msg_input_01a2cc96-f4ef-73b8-bbc4-ed6e5e9ddd21"),
+            Some("msg_input_01a2cc96-f4ef-74bc-8c70-61ddc864f462".into())
+        );
+        for id in [
+            "rs_0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b",
+            "msg_item042",
+            "call_1",
+            "é_1",
+        ] {
+            assert_eq!(siwc.map_item_id(id), None, "{id}");
+        }
         // What is no UUID still comes out as one, the same one each time.
         let other = Uuid::parse_str(&siwc.map_id(b"cache-1")).unwrap();
         assert_eq!(other.get_version(), Some(uuid::Version::Random));

@@ -538,14 +538,14 @@ impl Backend {
     ) -> Result<RunningResponse, GatewayError> {
         let body = native.as_ref().map(|(body, _)| body.get());
         if let Some(siwc) = self.siwc_for(body).await? {
-            if let Some((request, _)) = &mut adapted {
-                request.client_metadata = None;
-                if let Some(key) = &mut request.prompt_cache_key {
-                    *key = siwc.map_id(key.as_bytes());
-                }
+            // The public adapter's request goes as JSON too, to be rewritten
+            // like any other.
+            if let Some((request, session_id)) = adapted.take() {
+                native = Some((
+                    serde_json::value::to_raw_value(&request).map_err(GatewayError::internal)?,
+                    codex_api::build_session_headers(Some(session_id), None),
+                ));
             }
-            // Only a native request can hold items to rewrite; the public
-            // adapter accepts no such input.
             if let Some((body, _)) = &mut native
                 && may_need_rewrite(body.get())
             {
@@ -735,15 +735,19 @@ pub(crate) fn may_need_rewrite(body: &str) -> bool {
         "\"image_generation_call\"",
         "\"client_metadata\"",
         "\"prompt_cache_key\"",
+        "\"id\"",
+        "\"internal_chat_message_metadata_passthrough\"",
     ]
     .iter()
     .any(|name| body.contains(name))
 }
 
-/// Makes a body the one that goes on Sign in with ChatGPT. `client_metadata`,
-/// which the pi agent does not send, is dropped, `prompt_cache_key`, where Codex
-/// puts its session id, is mapped like the ids in the headers, and what the login
-/// refuses and can be said another way is put the way it accepts:
+/// Makes a body the one that goes on Sign in with ChatGPT. `client_metadata` and
+/// the items' `internal_chat_message_metadata_passthrough`, which the pi agent
+/// does not send, are dropped. The client's ids, in `prompt_cache_key`, where
+/// Codex puts its session id, and in item ids, are mapped like those in the
+/// headers. What the login refuses and can be said another way is put the way it
+/// accepts:
 ///
 /// - a `configuration_update` item changes the reasoning effort from its place in
 ///   the history on. It is dropped, and the last one's effort, or else
@@ -775,6 +779,17 @@ pub(crate) fn rewrite_for_siwc(
             if let Some(message) = as_user_message(item) {
                 *item = message;
                 changed = true;
+            }
+            if let Some(item) = item.as_object_mut() {
+                let fields = item.len();
+                item.retain(|name, _| name != "internal_chat_message_metadata_passthrough");
+                changed |= item.len() != fields;
+                if let Some(id) = item.get_mut("id")
+                    && let Some(mapped) = id.as_str().and_then(|id| siwc.map_item_id(id))
+                {
+                    *id = mapped.into();
+                    changed = true;
+                }
             }
             match item["reasoning"]["effort"].as_str() {
                 Some(update) if item["type"] == "configuration_update" => {
