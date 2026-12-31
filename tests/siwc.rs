@@ -245,7 +245,7 @@ async fn what_siwc_refuses_goes_to_the_codex_login() {
     let agent = history(
         json!({"type":"agent_message","author":"/root","recipient":"/root/a",
         "content":[{"type":"input_text","text":"Payload:"},
-            {"type":"encrypted_content","encrypted_content":"x"}]}),
+            {"type":"encrypted_content","encrypted_content":"gAAAAAx"}]}),
     );
     let encrypted = history(json!({"type":"function_call_output","call_id":"c",
         "output":[{"type":"encrypted_content","encrypted_content":"x"}]}));
@@ -556,6 +556,200 @@ async fn what_siwc_can_be_told_another_way_stays_on_it() {
         let sent = received.lock().unwrap().last().unwrap().1.clone();
         assert_eq!(sent["reasoning"]["effort"], expected, "{sent}");
         assert!(!sent.to_string().contains("configuration_update"), "{sent}");
+    }
+    gateway.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn agent_messages_are_kept_in_plain_text() {
+    // Answers every request with a call of its first tool.
+    let received = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let seen = received.clone();
+    let answer = move |token: &str, body: Value| {
+        let mut seen = seen.lock().unwrap();
+        let call = json!({"type":"function_call","call_id":"c","namespace":body["tools"][0]["name"],
+            "name":"spawn_agent","arguments":r#"{"message":"hi"}"#});
+        seen.push((token.to_owned(), body));
+        let response = json!({"id":format!("r{}", seen.len()),"object":"response",
+            "status":"completed","output":[call]});
+        [
+            json!({"type":"response.created","response":{"id":response["id"]}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":call}),
+            json!({"type":"response.completed","response":response}),
+        ]
+    };
+    let upstream = Router::new().route(
+        "/responses",
+        axum::routing::any(
+            move |headers: HeaderMap,
+                  ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+                  body: Bytes| async move {
+                let token = headers["authorization"].to_str().unwrap().to_owned();
+                match ws {
+                    Ok(ws) => ws.on_upgrade(move |mut socket| async move {
+                        while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                            for event in answer(&token, serde_json::from_str(&text).unwrap()) {
+                                let event = event.to_string().into();
+                                socket.send(Message::Text(event)).await.unwrap();
+                            }
+                        }
+                    }),
+                    Err(_) => {
+                        let events = answer(&token, serde_json::from_slice(&body).unwrap());
+                        let events = events.map(|event| format!("data: {event}\n\n"));
+                        respond(StatusCode::OK, "text/event-stream", events.concat())
+                    }
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let siwc = Siwc::new(home.path());
+    siwc.save(
+        &Credential::import(
+            r#"{"client_id":"oaiapp_1","access_token":"siwc","refresh_token":"refresh-1"}"#,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let auth =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    let (gateway_url, gateway) = serve(Backend {
+        provider: create_model_provider(
+            ModelProviderInfo::create_openai_provider(Some(url.clone())),
+            Some(auth.clone()),
+        ),
+        auth,
+        factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        api_transport: Default::default(),
+        chatgpt_base_url: url.clone(),
+        platform_base_url: url.clone(),
+        auth_base_url: url,
+        subscription_only: true,
+        compression: false,
+        agent_identity_policy: codex_login::AgentIdentityAuthPolicy::JwtOnly,
+        siwc: Some(siwc),
+    })
+    .await;
+
+    let tools = |namespace: &str, encrypted: bool| {
+        let mut message = json!({"type":"string"});
+        if encrypted {
+            message["encrypted"] = true.into();
+        }
+        json!([{"type":"namespace","name":namespace,"tools":[{"type":"function",
+            "name":"spawn_agent","parameters":{"type":"object","properties":{"message":message}}}]}])
+    };
+    let call = |namespace: &str, message: &str| {
+        json!({"type":"function_call","call_id":"c","namespace":namespace,"name":"spawn_agent",
+            "arguments":json!({"message":message}).to_string()})
+    };
+    let hint = |namespace: &str| {
+        json!({"type":"message","role":"developer","content":[{"type":"input_text",
+            "text":format!("such as `to=functions.{namespace}.spawn_agent`")}]})
+    };
+    let mail = |content: &str| {
+        json!({"type":"agent_message","author":"/root","recipient":"/root/a",
+            "content":[{"type":"encrypted_content","encrypted_content":content}]})
+    };
+    let body = |namespace: &str, input: Value| json!({"model":"gpt-5.1","stream":true,"input":input,"tools":tools(namespace, true)});
+    let send = async |body: &Value| {
+        let text = reqwest::Client::new()
+            .post(format!("{gateway_url}/codex/responses"))
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|event| serde_json::from_str(event).unwrap())
+            .collect::<Vec<Value>>()
+    };
+    let last = || received.lock().unwrap().last().unwrap().clone();
+    let mut plain_call = call("collaboration", "hi");
+    plain_call["encrypted_function_args"] = json!([]);
+
+    // The API refuses unmarked tools in the namespace `collaboration`. The client
+    // sees that name all the same, and that the arguments are not encrypted.
+    let own = body(
+        "collaboration",
+        json!([hint("collaboration"), call("collaboration", "earlier")]),
+    );
+    let events = send(&own).await;
+    let (token, sent) = last();
+    assert_eq!(token, "Bearer siwc");
+    assert_eq!(sent["tools"], tools("subagents", false));
+    assert_eq!(
+        sent["input"],
+        json!([hint("subagents"), call("subagents", "earlier")])
+    );
+    assert_eq!(events[1]["item"], plain_call);
+    assert_eq!(events[2]["response"]["output"], json!([plain_call]));
+
+    // A client with another namespace keeps it, and stores the text as encrypted.
+    let events = send(&body("agents", json!([mail("What is 2+3?")]))).await;
+    let (token, sent) = last();
+    assert_eq!(token, "Bearer siwc");
+    assert_eq!(sent["tools"], tools("agents", false));
+    assert_eq!(
+        sent["input"][0]["content"][1],
+        json!({"type":"input_text","text":"What is 2+3?"})
+    );
+    assert_eq!(events[1]["item"], call("agents", "hi"));
+
+    // The model reads encrypted arguments only while the tools are marked.
+    let encrypted = body("collaboration", json!([call("collaboration", "gAAAAAx")]));
+    let events = send(&encrypted).await;
+    assert_eq!(last().1, encrypted);
+    assert_eq!(events[1]["item"], call("collaboration", "hi"));
+
+    // The Codex login gets text too: its messages come back in later requests.
+    let on_codex = body("agents", json!([mail("gAAAAAx"), mail("What is 2+3?")]));
+    send(&on_codex).await;
+    let (token, sent) = last();
+    assert_ne!(token, "Bearer siwc");
+    assert_eq!(sent["tools"], tools("agents", false));
+    assert_eq!(sent["input"][0], on_codex["input"][0]);
+    assert_eq!(
+        sent["input"][1]["content"],
+        json!([{"type":"input_text","text":"What is 2+3?"}])
+    );
+
+    // On a socket, a frame that continues a response follows its history.
+    let socket_url = format!("{}/codex/responses", gateway_url.replacen("http", "ws", 1));
+    let (mut socket, _) = tokio_tungstenite::connect_async(socket_url).await.unwrap();
+    let next = body("collaboration", json!([]));
+    let untouched = call("collaboration", "hi");
+    let mut previous = Value::Null;
+    for (frame, continues, sent_tools, returned) in [
+        (&encrypted, false, tools("collaboration", true), &untouched),
+        (&next, true, tools("collaboration", true), &untouched),
+        (&own, false, tools("subagents", false), &plain_call),
+        (&next, true, tools("subagents", false), &plain_call),
+    ] {
+        let mut frame = frame.clone();
+        frame["type"] = "response.create".into();
+        if continues {
+            frame["previous_response_id"] = previous.clone();
+        }
+        socket.send(frame.to_string().into()).await.unwrap();
+        let mut events = Vec::<Value>::new();
+        for _ in 0..3 {
+            let reply = socket.next().await.unwrap().unwrap();
+            events.push(serde_json::from_str(reply.to_text().unwrap()).unwrap());
+        }
+        previous = events[0]["response"]["id"].clone();
+        assert_eq!(last().1["tools"], sent_tools);
+        assert_eq!(&events[1]["item"], returned);
+        assert_eq!(&events[2]["response"]["output"][0], returned);
     }
     gateway.abort();
     upstream.abort();

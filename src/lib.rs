@@ -1,3 +1,4 @@
+mod agent_messages;
 pub mod backend;
 pub mod error;
 pub mod files;

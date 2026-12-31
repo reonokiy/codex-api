@@ -1,5 +1,6 @@
 //! A connection-preserving relay. The caller's Codex parser consumes original messages.
 use crate::{
+    agent_messages::{make_plain, may_be_encrypted, restore},
     backend::{may_need_rewrite, refused_by_siwc, rewrite_for_siwc},
     error::GatewayError,
     server::{
@@ -134,6 +135,7 @@ pub(crate) async fn relay_with_telemetry<S, E>(
     let mut usage = crate::telemetry::WebSocketUsage::new(telemetry);
     let mut accumulator = crate::output::OutputAccumulator::default();
     let mut rewrites = Rewrites::default();
+    let has_siwc = codex.is_some();
     loop {
         let step = async {
             tokio::select! {
@@ -151,6 +153,8 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                                     }
                                 }
                             } else { v.as_str().to_owned() };
+                            // On either login, as over HTTP.
+                            let text = if has_siwc { rewrites.plain_agents(text) } else { text };
                             if let Some(connect) = codex.as_mut() && let Some(refused) = refused_by_siwc(&text) {
                                 match connect(refused).await {
                                     Ok(connected) => {
@@ -197,9 +201,10 @@ pub(crate) async fn relay_with_telemetry<S, E>(
                         Upstream::Text(v) => {
                             let received_at = std::time::Instant::now();
                             let mut text = v.as_str().to_owned();
-                            if let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if let Ok(mut event) = serde_json::from_str::<serde_json::Value>(&text) {
                                 usage.observe_at(&event, received_at);
                                 rewrites.observe(&event);
+                                if rewrites.renamed && restore(&mut event) { text = event.to_string(); }
                             }
                             if public && let Ok(mut event) = serde_json::from_str::<serde_json::Value>(&text) && accumulator.observe(&mut event) { text = event.to_string(); }
                             Message::Text(text.into())
@@ -231,21 +236,68 @@ pub(crate) async fn relay_with_telemetry<S, E>(
     }
 }
 
-/// [`rewrite_for_siwc`] across the frames of a socket. Codex leaves
-/// `reasoning.effort` at what the conversation began with, and a frame that
-/// continues a response carries no earlier items, so the effort of a rewritten
-/// request is kept for the frames that continue its response.
+/// What a request leaves to the frames that continue its response, which carry no
+/// earlier items.
+struct Kept<T> {
+    /// By `stream_id`, until the response of the request has an id.
+    pending: HashMap<Option<String>, T>,
+    /// By response id.
+    answered: HashMap<String, T>,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            answered: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Clone> Kept<T> {
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.answered.is_empty()
+    }
+
+    fn inherited(&self, frame: &serde_json::Value) -> Option<T> {
+        let id = frame["previous_response_id"].as_str()?;
+        self.answered.get(id).cloned()
+    }
+
+    fn keep(&mut self, frame: &serde_json::Value, value: Option<T>) {
+        let lane = frame["stream_id"].as_str().map(str::to_owned);
+        match value {
+            Some(value) => self.pending.insert(lane, value),
+            None => self.pending.remove(&lane),
+        };
+    }
+
+    fn observe(&mut self, event: &serde_json::Value) {
+        if event["type"] == "response.created"
+            && let Some(id) = event["response"]["id"].as_str()
+            && let Some(value) = self
+                .pending
+                .remove(&event["stream_id"].as_str().map(str::to_owned))
+        {
+            self.answered.insert(id.to_owned(), value);
+        }
+    }
+}
+
+/// [`make_plain`] and [`rewrite_for_siwc`] across the frames of a socket.
 #[derive(Default)]
 struct Rewrites {
-    /// By `stream_id`, until the response of the request has an id.
-    pending: HashMap<Option<String>, String>,
-    /// By response id.
-    answered: HashMap<String, String>,
+    /// Codex leaves `reasoning.effort` at what the conversation began with.
+    effort: Kept<String>,
+    /// The history has encrypted arguments of agent tools.
+    encrypted: Kept<()>,
+    /// A frame went upstream with the agent tools under another name.
+    renamed: bool,
 }
 
 impl Rewrites {
-    fn frame(&mut self, text: String) -> String {
-        if self.pending.is_empty() && self.answered.is_empty() && !may_need_rewrite(&text) {
+    fn plain_agents(&mut self, text: String) -> String {
+        if self.encrypted.is_empty() && !may_be_encrypted(&text) {
             return text;
         }
         let Ok(mut frame) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -254,28 +306,36 @@ impl Rewrites {
         if frame["type"] != "response.create" {
             return text;
         }
-        let lane = frame["stream_id"].as_str().map(str::to_owned);
-        let inherited = frame["previous_response_id"]
-            .as_str()
-            .and_then(|id| self.answered.get(id))
-            .cloned();
-        let (changed, effort) = rewrite_for_siwc(&mut frame, inherited);
-        match effort {
-            Some(effort) => self.pending.insert(lane, effort),
-            None => self.pending.remove(&lane),
+        let inherited = self.encrypted.inherited(&frame).is_some();
+        let plain = make_plain(&mut frame, inherited);
+        self.encrypted.keep(&frame, plain.encrypted.then_some(()));
+        self.renamed |= plain.renamed;
+        if plain.changed {
+            frame.to_string()
+        } else {
+            text
+        }
+    }
+
+    fn frame(&mut self, text: String) -> String {
+        if self.effort.is_empty() && !may_need_rewrite(&text) {
+            return text;
+        }
+        let Ok(mut frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return text;
         };
+        if frame["type"] != "response.create" {
+            return text;
+        }
+        let inherited = self.effort.inherited(&frame);
+        let (changed, effort) = rewrite_for_siwc(&mut frame, inherited);
+        self.effort.keep(&frame, effort);
         if changed { frame.to_string() } else { text }
     }
 
     fn observe(&mut self, event: &serde_json::Value) {
-        if event["type"] == "response.created"
-            && let Some(id) = event["response"]["id"].as_str()
-            && let Some(effort) = self
-                .pending
-                .remove(&event["stream_id"].as_str().map(str::to_owned))
-        {
-            self.answered.insert(id.to_owned(), effort);
-        }
+        self.effort.observe(event);
+        self.encrypted.observe(event);
     }
 }
 

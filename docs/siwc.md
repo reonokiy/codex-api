@@ -61,7 +61,8 @@ with any of them goes out on the Codex login:
 
 - the hosted `image_generation` tool, declared in `tools` or in a Responses Lite
   `additional_tools` item;
-- `encrypted_content` in an `agent_message` or a `function_call_output`.
+- `encrypted_content` in an `agent_message` or a `function_call_output`. New
+  conversations get no encrypted agent messages (below).
 
 Codex keeps these items in the conversation history, so every later request of
 that conversation goes out on the Codex login too. A WebSocket connection moves
@@ -80,6 +81,25 @@ way. Requests with these stay on Sign in with ChatGPT:
 - an `agent_message` in plain text becomes a user message that says who sent it
   to whom;
 - an `image_generation_call` becomes a user message with the image.
+
+### Multi-agent messages
+
+Codex marks the `message` parameter of `spawn_agent`, `send_message` and
+`followup_task` as `encrypted`. The API then returns that argument encrypted, and
+the agent that receives the message has it in its history from then on. With
+`siwc.json` present the gateway asks for plain text instead, on both logins:
+
+- it takes the mark off. The API refuses those tools without it in the namespace
+  `collaboration`, so upstream the namespace is called `subagents`, in the tools,
+  in earlier calls and in Codex's note on how to address the tools;
+- in the response the calls are in `collaboration` again, with an empty
+  `encrypted_function_args`, which tells Codex that the message is plain text;
+- a client with its own `tool_namespace` does not look at that field and sends
+  the text back as `encrypted_content`. The gateway makes it `input_text`.
+
+A conversation whose history has encrypted arguments keeps the marked tools: the
+model cannot read those arguments without them. Its agents still get encrypted
+messages, and so need the Codex login.
 
 Apart from that, request and response bodies, `usage` (including cached and
 cache-write tokens), `prompt_cache_key`, session headers and `x-codex-turn-state`

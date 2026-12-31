@@ -1,4 +1,5 @@
 use crate::{
+    agent_messages::{make_plain, may_be_encrypted, restore},
     error::GatewayError,
     siwc::{Bearer, Siwc},
     transport::{TapTransport, WireEvent},
@@ -44,16 +45,23 @@ pub struct RunningResponse {
     events: mpsc::Receiver<WireEvent>,
     /// Read from `events` to see how the stream begins, not yet handed out.
     held: std::collections::VecDeque<WireEvent>,
+    /// The agent tools went upstream under another name.
+    renamed: bool,
     pub finished: oneshot::Receiver<Result<(), String>>,
     pub headers: http::HeaderMap,
     observer: tokio::task::JoinHandle<()>,
 }
 impl RunningResponse {
     pub async fn next_event(&mut self) -> Option<WireEvent> {
-        match self.held.pop_front() {
-            Some(event) => Some(event),
-            None => self.events.recv().await,
+        let mut event = match self.held.pop_front() {
+            Some(event) => event,
+            None => self.events.recv().await?,
+        };
+        if self.renamed && restore(&mut event.value) {
+            let kind = event.value["type"].as_str().unwrap_or("message");
+            event.bytes = format!("event: {kind}\ndata: {}\n\n", event.value).into();
         }
+        Some(event)
     }
 
     /// Sign in with ChatGPT reports a spent allowance inside a 200 stream, after
@@ -498,6 +506,31 @@ impl Backend {
         adapted: Adapted,
         mut native: Native,
     ) -> Result<RunningResponse, GatewayError> {
+        let mut renamed = false;
+        // On either login: a conversation that has an encrypted message can no
+        // longer use Sign in with ChatGPT.
+        if self.siwc.is_some()
+            && let Some((body, _)) = &mut native
+            && may_be_encrypted(body.get())
+        {
+            let mut value: Value =
+                serde_json::from_str(body.get()).map_err(GatewayError::internal)?;
+            let plain = make_plain(&mut value, false);
+            if plain.changed {
+                *body = serde_json::value::to_raw_value(&value).map_err(GatewayError::internal)?;
+            }
+            renamed = plain.renamed;
+        }
+        let mut running = self.start_prepared(adapted, native).await?;
+        running.renamed = renamed;
+        Ok(running)
+    }
+
+    async fn start_prepared(
+        &self,
+        adapted: Adapted,
+        mut native: Native,
+    ) -> Result<RunningResponse, GatewayError> {
         let body = native.as_ref().map(|(body, _)| body.get());
         if let Some(siwc) = self.siwc_for(body).await? {
             // Only a native request can hold these items; the public adapter
@@ -674,6 +707,7 @@ impl Backend {
             headers: response_headers.get().cloned().unwrap_or_default(),
             events: receiver,
             held: Default::default(),
+            renamed: false,
             finished,
             observer,
         }))
