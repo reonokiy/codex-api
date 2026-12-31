@@ -524,6 +524,11 @@ async fn respond(
         .inspect_err(|e| {
             usage.failure(e.code);
         })?;
+    usage.expect_faster_model(
+        running
+            .headers
+            .contains_key(crate::telemetry::FASTER_MODEL_HEADER),
+    );
     let upstream_headers = forward_response_headers(&running.headers);
     let mut accumulator = crate::output::OutputAccumulator::default();
     if stream {

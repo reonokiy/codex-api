@@ -528,7 +528,31 @@ pub struct UsageGuard {
     error: Option<&'static str>,
     usage: Option<Usage>,
 }
+/// The upstream sends this with the answer of a larger model.
+pub(crate) const FASTER_MODEL_HEADER: &str = "x-codex-safety-buffering-faster-model";
+
 impl UsageGuard {
+    /// Warns when an answer that should name a faster model names none: the
+    /// faster model may have given it. The luna models are the faster ones, and
+    /// the automatic review model has none either.
+    pub(crate) fn expect_faster_model(&self, named: bool) {
+        let model = self.model.to_ascii_lowercase();
+        if named
+            || self.operation != "responses"
+            || model == "unknown"
+            || model == "codex-auto-review"
+            || model.contains("luna")
+        {
+            return;
+        }
+        tracing::warn!(
+            model = %self.model,
+            request_id = %self.request_id,
+            transport = self.transport,
+            "answered without {FASTER_MODEL_HEADER}"
+        );
+    }
+
     pub fn failure(&mut self, code: &'static str) {
         self.status = "error";
         self.error = Some(code);
@@ -818,6 +842,18 @@ impl WebSocketUsage {
         let lane = label(event["stream_id"].as_str()).unwrap_or_default();
         let id = label(event["response"]["id"].as_str());
         match event["type"].as_str() {
+            // The headers of a turn's answer, ahead of its response.created.
+            Some("codex.response.metadata") => {
+                if let Some(guard) = self.pending.get(&lane).and_then(VecDeque::front)
+                    && let Some(headers) = event["headers"].as_object()
+                {
+                    guard.expect_faster_model(
+                        headers
+                            .keys()
+                            .any(|name| name.eq_ignore_ascii_case(FASTER_MODEL_HEADER)),
+                    );
+                }
+            }
             Some("response.created") => {
                 if let Some(id) = id
                     && !self.active.contains_key(&id)
@@ -1171,6 +1207,49 @@ mod tests {
         assert_eq!(body["usage_available"], false);
         assert!(body.get("total_tokens").is_none());
         assert_eq!(body["status"], "cancelled");
+    }
+
+    #[test]
+    fn websocket_turns_warn_when_a_larger_model_names_no_faster_one() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = LogWriter(log.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut socket = WebSocketUsage::new(RequestTelemetry::new(None, &HeaderMap::new()));
+            for (model, header) in [
+                ("gpt-6.3-astra", "x-models-etag"),
+                ("gpt-6.2-sol", "X-Codex-Safety-Buffering-Faster-Model"),
+                ("gpt-6-luna", "x-models-etag"),
+            ] {
+                socket.request(
+                    &json!({"type":"response.create","model":model,"stream_id":model}).to_string(),
+                );
+                socket.observe(&json!({"type":"codex.response.metadata","stream_id":model,
+                    "headers":{header:"value"}}));
+            }
+        });
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(
+            log.contains("WARN") && log.contains("gpt-6.3-astra"),
+            "{log}"
+        );
+        assert!(log.contains("request_id="), "{log}");
+    }
+
+    #[derive(Clone)]
+    struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
